@@ -67,6 +67,25 @@ pub fn diff_text(old: &str, new: &str) -> FileDiff {
     result
 }
 
+// The header line of a hunk, like `@@ -1,7 +1,7 @@`:
+// old_start,old_len then new_start,new_len. A side with no lines (a brand new
+// or fully deleted file) is written as `0,0`.
+pub fn hunk_header(hunk: &[DiffLine]) -> String {
+    let old_start = hunk.iter().find_map(|l| l.old_no).unwrap_or(0);
+    let new_start = hunk.iter().find_map(|l| l.new_no).unwrap_or(0);
+    // `filter(..).count()` counts the lines that exist on that side.
+    let old_len = hunk.iter().filter(|l| l.old_no.is_some()).count();
+    let new_len = hunk.iter().filter(|l| l.new_no.is_some()).count();
+    format!("@@ -{old_start},{old_len} +{new_start},{new_len} @@")
+}
+
+impl FileDiff {
+    // How many rows the diff takes on screen: one header per hunk plus its lines.
+    pub fn rendered_lines(&self) -> usize {
+        self.hunks.iter().map(|h| 1 + h.len()).sum()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -99,6 +118,15 @@ mod tests {
         // 3 lines before, the change, 3 lines after.
         assert_eq!(texts, ["2", "3", "4", "5", "FIVE", "6", "7", "8"]);
         assert_eq!(d.hunks[0][0].kind, LineKind::Context);
+        assert_eq!(hunk_header(&d.hunks[0]), "@@ -2,7 +2,7 @@");
+    }
+
+    #[test]
+    fn headers_for_created_and_deleted() {
+        let created = diff_text("", "a\nb\n");
+        assert_eq!(hunk_header(&created.hunks[0]), "@@ -0,0 +1,2 @@");
+        let deleted = diff_text("a\nb\n", "");
+        assert_eq!(hunk_header(&deleted.hunks[0]), "@@ -1,2 +0,0 @@");
     }
 
     #[test]

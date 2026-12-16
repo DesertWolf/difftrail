@@ -1,24 +1,31 @@
-// Rewind step 2: turn raw file events into real snapshots of file contents.
+// Rewind: watch a folder, record real changes as snapshots, show diffs.
+// Default is a full-screen terminal UI (ratatui); `--log` prints to stdout.
 //
 // Crates are Rust libraries listed in Cargo.toml. We use:
 //   - notify: tells us when files change
 //   - ctrlc:  lets us react to Ctrl+C (default behaviour just kills the process)
 //   - chrono: local time (std only knows UTC)
+//   - similar: computes diffs; ratatui: draws the terminal UI
 
 // `mod snapshot;` tells Rust "there is a module in src/snapshot.rs". Then
 // `use` brings its public items into scope so we can name them directly. Same for `mod diff;`.
+mod app;
 mod diff;
 mod snapshot;
+mod ui;
 
 use std::collections::{BTreeSet, HashSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, RecvTimeoutError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use app::App;
+use diff::{LineKind, diff_text, hunk_header};
 use notify::{RecursiveMode, Watcher};
-use diff::{LineKind, diff_text};
+use ratatui::DefaultTerminal;
+use ratatui::crossterm::event::{self, Event, KeyEventKind};
 use snapshot::History;
 
 // Folders we never report. A `const` is a value fixed at compile time;
@@ -42,23 +49,61 @@ enum ReadResult {
     TooBigOrBinary,
 }
 
+// Collects changed paths until things have been quiet for QUIET_PERIOD.
+// A set holds each path once, so a file touched 10 times is handled once.
+// BTreeSet keeps the paths sorted, so output order is stable.
+struct Debounce {
+    pending: BTreeSet<PathBuf>,
+    last_event: Instant,
+}
+
+impl Debounce {
+    fn new() -> Self {
+        Debounce {
+            pending: BTreeSet::new(),
+            last_event: Instant::now(),
+        }
+    }
+
+    // Note the (non-ignored) paths of one notify event, relative to `root`.
+    fn add(&mut self, event: &notify::Event, root: &Path) {
+        for path in &event.paths {
+            if let Ok(rel) = path.strip_prefix(root)
+                && !is_ignored(rel)
+            {
+                self.pending.insert(rel.to_path_buf());
+                self.last_event = Instant::now();
+            }
+        }
+    }
+
+    // Is there a batch whose quiet period has passed?
+    fn ready(&self) -> bool {
+        !self.pending.is_empty() && self.last_event.elapsed() >= QUIET_PERIOD
+    }
+
+    // Hand over the batch and leave the set empty.
+    fn take(&mut self) -> BTreeSet<PathBuf> {
+        std::mem::take(&mut self.pending)
+    }
+}
+
 // `Result<T, E>` is Rust's way of saying "this might fail". `Box<dyn Error>`
 // means "any kind of error", which keeps this beginner-friendly.
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // `.nth(1)` is the first real argument; it's an `Option` (Some or None).
-    // Collect the arguments after the program name. `--no-diff` is a flag; the
-    // first other argument is the folder.
+    // Arguments after the program name: `--log` and `--no-diff` are flags;
+    // the first other argument is the folder.
+    let mut log_mode = false;
     let mut show_diff = true;
     let mut path_arg: Option<String> = None;
     for arg in std::env::args().skip(1) {
-        if arg == "--no-diff" {
-            show_diff = false;
-        } else if path_arg.is_none() {
-            path_arg = Some(arg);
+        match arg.as_str() {
+            "--log" => log_mode = true,
+            "--no-diff" => show_diff = false,
+            _ if path_arg.is_none() => path_arg = Some(arg),
+            _ => {}
         }
     }
-    // `.map(PathBuf::from)` converts inside the Some; `unwrap_or_else` supplies
-    // a default when it's None.
     let root: PathBuf = path_arg
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("."));
@@ -68,45 +113,109 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let mut history = History::new();
     // Paths we've already warned about, so each warning prints once.
-    // A HashSet is like a HashMap with only keys: "have I seen this?"
     let mut warned: HashSet<PathBuf> = HashSet::new();
 
-    // `&mut` lends these out so the function can change them.
     baseline(&root, &root, &mut history, &mut warned)?;
     println!("Baseline: {} files", history.tracked_files());
 
     // A channel is a pipe between threads. notify sends events into `tx`
     // from its own thread; our loop reads them from `rx`.
     let (tx, rx) = mpsc::channel();
+    let mut watcher = notify::recommended_watcher(tx)?;
+    watcher.watch(&root, RecursiveMode::Recursive)?;
+
+    if log_mode {
+        run_log(&root, history, warned, &rx, show_diff)
+    } else {
+        // `ratatui::init()` switches the terminal to full-screen "raw" mode and
+        // installs a panic hook that puts it back, so even a crash leaves your
+        // shell usable. We call `restore()` ourselves when the UI loop ends,
+        // whether it succeeded or failed, and only then look at the result.
+        let mut terminal = ratatui::init();
+        let result = run_tui(
+            &mut terminal,
+            App::new(root.clone(), history),
+            warned,
+            &root,
+            &rx,
+        );
+        ratatui::restore();
+        result
+    }
+}
+
+type WatchResult = notify::Result<notify::Event>;
+
+// The full-screen UI. Each pass of the loop: redraw, wait up to 50ms for a
+// key, drain file events, process a batch if one is ready. (Immediate mode:
+// every pass rebuilds the whole screen from `app`.)
+fn run_tui(
+    terminal: &mut DefaultTerminal,
+    mut app: App,
+    mut warned: HashSet<PathBuf>,
+    root: &Path,
+    rx: &mpsc::Receiver<WatchResult>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut debounce = Debounce::new();
+
+    while !app.should_quit {
+        // `&app` is a shared borrow: draw can read but not change it.
+        terminal.draw(|frame| ui::draw(frame, &app))?;
+
+        if event::poll(Duration::from_millis(50))?
+            && let Event::Key(key) = event::read()?
+            && key.kind == KeyEventKind::Press
+        {
+            app.handle_key(key); // `&mut self`: this is where state changes
+        }
+
+        // `try_recv` never waits: Ok while events are queued, Err when empty.
+        while let Ok(result) = rx.try_recv() {
+            if let Ok(event) = result {
+                debounce.add(&event, root);
+            }
+        }
+
+        if debounce.ready() {
+            let before = app.selection_key();
+            // We drop the returned ids: the UI reads `history` directly.
+            process_batch(root, debounce.take(), &mut app.history, &mut warned);
+            app.restore_selection(before);
+        }
+    }
+    Ok(())
+}
+
+// The old stdout mode, kept for debugging.
+fn run_log(
+    root: &Path,
+    mut history: History,
+    mut warned: HashSet<PathBuf>,
+    rx: &mpsc::Receiver<WatchResult>,
+    show_diff: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
     let (stop_tx, stop_rx) = mpsc::channel::<()>();
     ctrlc::set_handler(move || {
         let _ = stop_tx.send(());
     })?;
-
-    let mut watcher = notify::recommended_watcher(tx)?;
-    watcher.watch(&root, RecursiveMode::Recursive)?;
     println!("Watching {} (Ctrl+C to stop)", root.display());
 
-    // Debounce: paths wait here until things go quiet. A set holds each path
-    // once, so a file touched 10 times is handled once. BTreeSet keeps them
-    // sorted, so output order is stable.
-    let mut pending: BTreeSet<PathBuf> = BTreeSet::new();
-
+    let mut debounce = Debounce::new();
     loop {
         if stop_rx.try_recv().is_ok() {
-            process(&root, &mut pending, &mut history, &mut warned, show_diff);
+            log_batch(root, debounce.take(), &mut history, &mut warned, show_diff);
             println!(
                 "Recorded {} snapshots across {} files",
                 history.snapshots.len(),
                 history.files_with_snapshots()
             );
             println!("Stopping.");
-            break;
+            return Ok(());
         }
 
         // While nothing is pending, wake every 200ms (to check Ctrl+C).
         // Once something is pending, wait for 150ms of quiet.
-        let wait = if pending.is_empty() {
+        let wait = if debounce.pending.is_empty() {
             Duration::from_millis(200)
         } else {
             QUIET_PERIOD
@@ -114,96 +223,102 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
         // `match` on an enum: Rust makes us handle every case.
         match rx.recv_timeout(wait) {
-            Ok(Ok(event)) => {
-                for path in event.paths {
-                    if let Ok(rel) = path.strip_prefix(&root)
-                        && !is_ignored(rel)
-                    {
-                        pending.insert(rel.to_path_buf());
-                    }
-                }
-            }
+            Ok(Ok(event)) => debounce.add(&event, root),
             Ok(Err(e)) => eprintln!("watch error: {e}"),
-            // Quiet for the whole wait: time to handle the batch.
             Err(RecvTimeoutError::Timeout) => {
-                process(&root, &mut pending, &mut history, &mut warned, show_diff);
+                log_batch(root, debounce.take(), &mut history, &mut warned, show_diff);
             }
-            Err(RecvTimeoutError::Disconnected) => break,
+            Err(RecvTimeoutError::Disconnected) => return Ok(()),
         }
     }
-    Ok(())
 }
 
-// Handle one batch: read each path as it is NOW and let History decide
-// whether anything really changed. We ignore what kind of event it was.
-fn process(
+// Process a batch and print each new snapshot (log mode only).
+fn log_batch(
     root: &Path,
-    pending: &mut BTreeSet<PathBuf>,
+    batch: BTreeSet<PathBuf>,
     history: &mut History,
     warned: &mut HashSet<PathBuf>,
     show_diff: bool,
 ) {
-    // `std::mem::take` empties `pending` and gives us its old contents.
-    for rel in std::mem::take(pending) {
+    let outcome = process_batch(root, batch, history, warned);
+    for rel in &outcome.skipped {
+        println!("skipped binary/large: {}", rel.display());
+    }
+    for id in outcome.new_ids {
+        print_snapshot(history, id, show_diff);
+    }
+}
+
+// What a batch produced.
+struct Outcome {
+    new_ids: Vec<usize>,   // ids of the snapshots recorded
+    skipped: Vec<PathBuf>, // newly-seen binary/large files
+}
+
+// Handle one batch: read each path as it is NOW and let History decide
+// whether anything really changed. We ignore what kind of event it was.
+// This function never prints, because the TUI owns the screen.
+fn process_batch(
+    root: &Path,
+    batch: BTreeSet<PathBuf>,
+    history: &mut History,
+    warned: &mut HashSet<PathBuf>,
+) -> Outcome {
+    let mut outcome = Outcome {
+        new_ids: Vec::new(),
+        skipped: Vec::new(),
+    };
+    for rel in batch {
         let contents = match read_file(&root.join(&rel)) {
             Ok(ReadResult::Text(text)) => Some(text), // `text` is moved into the Option
             Ok(ReadResult::Missing) => None,
             Ok(ReadResult::Skip) => continue,
             Ok(ReadResult::TooBigOrBinary) => {
-                warn_skipped(&rel, warned);
+                if warned.insert(rel.clone()) {
+                    outcome.skipped.push(rel);
+                }
                 continue;
             }
-            Err(e) => {
-                eprintln!("could not read {}: {e}", rel.display());
-                continue;
-            }
+            // Unreadable (permissions, ...): skip it quietly.
+            Err(_) => continue,
         };
-
-        // `record` borrows `history` mutably for as long as the Snapshot it
-        // returns is alive. We copy out the few small fields we need so that
-        // borrow ends, and then we're free to borrow `history` again below.
-        let Some((id, kind, time)) = history
-            .record(&rel, contents)
-            .map(|snap| (snap.id, snap.kind, snap.time))
-        else {
-            continue; // nothing really changed
-        };
-
-        // Two shared borrows (`&`) at once are fine; both just read.
-        let new_text = history.get(id).and_then(|s| s.contents.as_deref());
-        let old_text = history.before(id);
-        // A missing side counts as an empty file.
-        let d = diff_text(old_text.unwrap_or(""), new_text.unwrap_or(""));
-
-        println!(
-            "#{id} {} {} {} +{} -{}",
-            time.format("%H:%M:%S"),
-            kind.label(),
-            rel.display(),
-            d.added,
-            d.removed
-        );
-        if show_diff {
-            print_diff(&d);
+        // `record` returns Some(&Snapshot) only if something really changed.
+        if let Some(snap) = history.record(&rel, contents) {
+            outcome.new_ids.push(snap.id);
         }
+    }
+    outcome
+}
+
+fn print_snapshot(history: &History, id: usize, show_diff: bool) {
+    let Some(snap) = history.get(id) else { return };
+    let d = diff_text(
+        history.before(id).unwrap_or(""),
+        snap.contents.as_deref().unwrap_or(""),
+    );
+    println!(
+        "#{id} {} {} {} +{} -{}",
+        snap.time.format("%H:%M:%S"),
+        snap.kind.label(),
+        snap.path.display(),
+        d.added,
+        d.removed
+    );
+    if show_diff {
+        print_diff(&d);
     }
 }
 
 fn print_diff(d: &diff::FileDiff) {
     let mut printed = 0;
-    let mut total = 0; // every line we would print, so we can say how many were cut
-    for hunk in &d.hunks {
-        total += 1 + hunk.len(); // the header plus the lines
-    }
+    let total = d.rendered_lines(); // so we can say how many were cut
 
     'hunks: for hunk in &d.hunks {
-        // The header shows where the hunk starts in the old and new file.
-        let old_start = hunk.iter().find_map(|l| l.old_no).unwrap_or(0);
-        let new_start = hunk.iter().find_map(|l| l.new_no).unwrap_or(0);
         if printed == MAX_DIFF_LINES {
             break;
         }
-        println!("{CYAN}@@ -{old_start},+{new_start} @@{RESET}");
+        println!("{CYAN}{}{RESET}", hunk_header(hunk));
         printed += 1;
 
         for line in hunk {

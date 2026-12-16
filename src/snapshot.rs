@@ -68,6 +68,15 @@ impl History {
         self.latest.insert(path, contents);
     }
 
+    // The contents of a file at startup / right now (None if it didn't / doesn't exist).
+    pub fn baseline_of(&self, path: &Path) -> Option<&str> {
+        self.baseline.get(path).map(|s| s.as_str())
+    }
+
+    pub fn current_of(&self, path: &Path) -> Option<&str> {
+        self.latest.get(path).map(|s| s.as_str())
+    }
+
     // Look up a snapshot by id. Ids start at 1, so id N is at index N - 1.
     pub fn get(&self, id: usize) -> Option<&Snapshot> {
         self.snapshots.get(id.checked_sub(1)?)
