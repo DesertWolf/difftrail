@@ -10,6 +10,7 @@
 use std::collections::{BTreeSet, HashSet};
 use std::fs;
 use std::io;
+use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -40,6 +41,20 @@ pub enum WatchMsg {
     Error(String),
 }
 
+impl WatchMsg {
+    // A short one-line description for the debug log (no file contents).
+    pub fn describe(&self) -> String {
+        match self {
+            WatchMsg::BaselineFile(..) => "baseline file".to_string(),
+            WatchMsg::BaselineDone(n) => format!("baseline done: {n} files"),
+            WatchMsg::Changed(p, Some(t)) => format!("changed {} ({} bytes)", p.display(), t.len()),
+            WatchMsg::Changed(p, None) => format!("gone {}", p.display()),
+            WatchMsg::Skipped(p) => format!("skipped {}", p.display()),
+            WatchMsg::Error(e) => format!("error: {e}"),
+        }
+    }
+}
+
 // Start the worker thread. Returns the receiving end of the channel and a
 // handle we can `join` (wait for) at shutdown.
 //
@@ -47,19 +62,43 @@ pub enum WatchMsg {
 // threads. `Arc` is a reference-counted pointer: cloning it gives a second
 // owner of the same value, and the value lives until the last owner is gone.
 // `AtomicBool` can be read and written by several threads without a lock.
-pub fn spawn(root: PathBuf, stop: Arc<AtomicBool>) -> (Receiver<WatchMsg>, JoinHandle<()>) {
+pub fn spawn(
+    root: PathBuf,
+    stop: Arc<AtomicBool>,
+) -> io::Result<(Receiver<WatchMsg>, JoinHandle<()>)> {
     // A channel is a one-way pipe: `tx` (Sender) goes to the worker, `rx`
     // (Receiver) stays with the caller.
     let (tx, rx) = mpsc::channel();
     // `move` makes the closure take ownership of `root`, `stop` and `tx`.
     // That is required: the new thread may outlive this function, so it can't
     // just borrow them.
-    let handle = thread::spawn(move || {
-        if let Err(e) = run(&root, &stop, &tx) {
-            let _ = tx.send(WatchMsg::Error(e.to_string()));
-        }
-    });
-    (rx, handle)
+    // The thread gets a name so the panic hook can tell it from "main".
+    let handle = thread::Builder::new()
+        .name("rewind-watcher".to_string())
+        .spawn(move || {
+            // `catch_unwind` turns a panic inside the worker into a value, so
+            // a bug here shows up as a status-bar error instead of killing
+            // the thread silently (or, worse, the whole screen).
+            let outcome = panic::catch_unwind(AssertUnwindSafe(|| run(&root, &stop, &tx)));
+            let problem = match outcome {
+                Ok(Ok(())) => return,
+                Ok(Err(e)) => e.to_string(),
+                Err(payload) => format!("watcher crashed: {}", panic_text(payload.as_ref())),
+            };
+            let _ = tx.send(WatchMsg::Error(problem));
+        })?;
+    Ok((rx, handle))
+}
+
+// Pull the message out of a panic payload (it's either a &str or a String).
+fn panic_text(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        s.to_string()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "unknown panic".to_string()
+    }
 }
 
 type BoxError = Box<dyn std::error::Error>;
@@ -272,6 +311,14 @@ mod tests {
     }
 
     #[test]
+    fn a_panic_is_turned_into_text() {
+        let caught = panic::catch_unwind(|| panic!("boom {}", 1)).unwrap_err();
+        assert_eq!(panic_text(caught.as_ref()), "boom 1");
+        let caught = panic::catch_unwind(|| panic!("plain")).unwrap_err();
+        assert_eq!(panic_text(caught.as_ref()), "plain");
+    }
+
+    #[test]
     fn worker_sends_baseline_then_changes_and_stops() {
         let dir = std::env::temp_dir().join(format!("rewind-test-{}", std::process::id()));
         fs::create_dir_all(dir.join(".git")).unwrap();
@@ -280,7 +327,7 @@ mod tests {
         let root = dir.canonicalize().unwrap();
 
         let stop = Arc::new(AtomicBool::new(false));
-        let (rx, handle) = spawn(root.clone(), Arc::clone(&stop));
+        let (rx, handle) = spawn(root.clone(), Arc::clone(&stop)).unwrap();
 
         let msgs = collect(&rx, |m| {
             m.iter().any(|x| matches!(x, WatchMsg::BaselineDone(_)))

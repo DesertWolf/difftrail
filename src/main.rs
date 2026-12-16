@@ -4,6 +4,10 @@
 // Threads: a worker thread (watcher.rs) watches and reads files and sends
 // messages; this main thread owns all the state (History) and the screen.
 //
+// RULE: nothing may print while the TUI is up (it would scroll the screen and
+// stack copies of it). Only logmode.rs prints; tests/no_prints.rs enforces it.
+// Use `--debug-log <file>` for debugging output instead.
+//
 // Crates are Rust libraries listed in Cargo.toml. We use:
 //   - notify: tells us when files change
 //   - ctrlc:  lets us react to Ctrl+C in --log mode
@@ -11,7 +15,9 @@
 //   - similar: computes diffs; ratatui: draws the terminal UI
 
 mod app;
+mod debuglog;
 mod diff;
+mod logmode;
 mod snapshot;
 mod timeline;
 mod ui;
@@ -20,24 +26,14 @@ mod watcher;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::sync::mpsc::Receiver;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use app::App;
-use diff::{LineKind, diff_text, hunk_header};
 use ratatui::DefaultTerminal;
 use ratatui::crossterm::event::{self, Event, KeyEventKind};
-use snapshot::History;
 use watcher::WatchMsg;
-
-// Plain ANSI escape codes for --log mode: terminals treat these as colors.
-const GREEN: &str = "\x1b[32m";
-const RED: &str = "\x1b[31m";
-const CYAN: &str = "\x1b[36m";
-const DIM: &str = "\x1b[2m";
-const RESET: &str = "\x1b[0m";
-const MAX_DIFF_LINES: usize = 40;
 
 // How long we wait for the worker thread to finish at shutdown.
 const JOIN_TIMEOUT: Duration = Duration::from_secs(1);
@@ -45,18 +41,25 @@ const JOIN_TIMEOUT: Duration = Duration::from_secs(1);
 // `Result<T, E>` is Rust's way of saying "this might fail". `Box<dyn Error>`
 // means "any kind of error", which keeps this beginner-friendly.
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // Arguments after the program name: `--log` and `--no-diff` are flags;
-    // the first other argument is the folder.
+    // Arguments after the program name. `--log`, `--no-diff` are flags and
+    // `--debug-log <file>` takes a value; the first other argument is the folder.
     let mut log_mode = false;
     let mut show_diff = true;
+    let mut debug_log: Option<String> = None;
     let mut path_arg: Option<String> = None;
-    for arg in std::env::args().skip(1) {
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
         match arg.as_str() {
             "--log" => log_mode = true,
             "--no-diff" => show_diff = false,
+            // `args.next()` takes the word after the flag.
+            "--debug-log" => debug_log = Some(args.next().ok_or("--debug-log needs a file name")?),
             _ if path_arg.is_none() => path_arg = Some(arg),
             _ => {}
         }
+    }
+    if let Some(file) = debug_log {
+        debuglog::init(std::path::Path::new(&file))?;
     }
     let root: PathBuf = path_arg
         .map(PathBuf::from)
@@ -69,25 +72,44 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // finish. `Arc::clone` makes a second owner of the same flag (it does not
     // copy the bool).
     let stop = Arc::new(AtomicBool::new(false));
-    let (rx, worker) = watcher::spawn(root.clone(), Arc::clone(&stop));
+    let (rx, worker) = watcher::spawn(root.clone(), Arc::clone(&stop))?;
 
     if log_mode {
-        let result = run_log(&root, &rx, &stop, show_diff);
+        let result = logmode::run_log(&root, &rx, &stop, show_diff);
         shutdown(&stop, worker);
         result
     } else {
-        // `ratatui::init()` switches the terminal to full-screen "raw" mode and
-        // installs a panic hook that puts it back, so even a crash leaves your
-        // shell usable.
+        // `ratatui::init()` switches to the ALTERNATE screen (a separate
+        // screen with no scrollback, like vim uses) and raw mode, and
+        // installs a panic hook that puts the terminal back.
         let mut terminal = ratatui::init();
+        guard_panic_hook();
         let result = run_tui(&mut terminal, App::loading(root), &rx);
-        // Order matters: tell the worker to stop, give the terminal back to
-        // the user right away, then wait (briefly) for the worker.
+        // Every way out of `run_tui` (Ok or Err) lands here: tell the worker
+        // to stop, give the terminal back right away, then wait (briefly) for
+        // the worker. A panic on this thread is restored by ratatui's hook.
         stop.store(true, Ordering::Relaxed);
         ratatui::restore();
         shutdown(&stop, worker);
         result
     }
+}
+
+// ratatui's panic hook restores the terminal when ANY thread panics. That is
+// wrong for our worker thread: the terminal would be torn down while the main
+// thread keeps drawing, and the screen would stack up in the normal buffer.
+// So we wrap the hook: only a panic on the main thread restores the terminal;
+// a worker panic is logged to the debug file (the worker itself catches it and
+// reports it to the status bar).
+fn guard_panic_hook() {
+    let ratatui_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        if std::thread::current().name() == Some("main") {
+            ratatui_hook(info);
+        } else {
+            debuglog::write(format!("panic in worker thread: {info}"));
+        }
+    }));
 }
 
 // Ask the worker to stop and wait for it, but never longer than JOIN_TIMEOUT.
@@ -130,7 +152,16 @@ fn run_tui(
                     app.handle_key(key); // `&mut self`: state changes here
                     dirty = true;
                 }
-                Event::Resize(..) => dirty = true,
+                Event::Resize(..) => {
+                    // The old frame no longer matches the screen size.
+                    // `autoresize` notices the new size, clears the screen and
+                    // forgets the old frame, so the next draw repaints every
+                    // cell. We don't use `terminal.clear()`: it asks the
+                    // terminal where the cursor is and waits for an answer,
+                    // which fails (and would end the program) if none comes.
+                    terminal.autoresize()?;
+                    dirty = true;
+                }
                 _ => {}
             }
         }
@@ -138,113 +169,16 @@ fn run_tui(
         // `try_recv` never waits: it gives Ok(msg) while messages are queued
         // and Err once the channel is empty, which ends the `while let`.
         while let Ok(msg) = rx.try_recv() {
+            debuglog::write(msg.describe());
             if app.apply(msg) {
                 dirty = true;
             }
         }
 
-        // Lets a status-bar error expire after a few seconds.
+        // Lets a status-bar notice expire after a few seconds.
         if app.tick() {
             dirty = true;
         }
     }
     Ok(())
-}
-
-// The old stdout mode, kept for debugging. It uses the same worker thread,
-// so files are read in exactly one place.
-fn run_log(
-    root: &std::path::Path,
-    rx: &Receiver<WatchMsg>,
-    stop: &Arc<AtomicBool>,
-    show_diff: bool,
-) -> Result<(), Box<dyn std::error::Error>> {
-    // Ctrl+C just sets the same stop flag the worker uses. The closure gets
-    // its own Arc (`move` transfers ownership of that clone into it).
-    let stop_for_handler = Arc::clone(stop);
-    ctrlc::set_handler(move || stop_for_handler.store(true, Ordering::Relaxed))?;
-    println!("Watching {} (Ctrl+C to stop)", root.display());
-
-    let mut history = History::new();
-    while !stop.load(Ordering::Relaxed) {
-        match rx.recv_timeout(Duration::from_millis(100)) {
-            Ok(msg) => log_msg(msg, &mut history, show_diff),
-            Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => break,
-        }
-    }
-    while let Ok(msg) = rx.try_recv() {
-        log_msg(msg, &mut history, show_diff);
-    }
-    println!(
-        "Recorded {} snapshots across {} files",
-        history.snapshots.len(),
-        history.files_with_snapshots()
-    );
-    println!("Stopping.");
-    Ok(())
-}
-
-fn log_msg(msg: WatchMsg, history: &mut History, show_diff: bool) {
-    // `match` on an enum: Rust makes us handle every variant.
-    match msg {
-        WatchMsg::BaselineFile(path, text) => history.set_baseline(path, text),
-        WatchMsg::BaselineDone(n) => println!("Baseline: {n} files"),
-        WatchMsg::Changed(path, contents) => {
-            if let Some(snap) = history.record(&path, contents) {
-                let id = snap.id;
-                print_snapshot(history, id, show_diff);
-            }
-        }
-        WatchMsg::Skipped(path) => println!("skipped binary/large: {}", path.display()),
-        WatchMsg::Error(e) => eprintln!("watch error: {e}"),
-    }
-}
-
-fn print_snapshot(history: &History, id: usize, show_diff: bool) {
-    let Some(snap) = history.get(id) else { return };
-    let d = diff_text(
-        history.before(id).unwrap_or(""),
-        snap.contents.as_deref().unwrap_or(""),
-    );
-    println!(
-        "#{id} {} {} {} +{} -{}",
-        snap.time.format("%H:%M:%S"),
-        snap.kind.label(),
-        snap.path.display(),
-        d.added,
-        d.removed
-    );
-    if show_diff {
-        print_diff(&d);
-    }
-}
-
-fn print_diff(d: &diff::FileDiff) {
-    let mut printed = 0;
-    let total = d.rendered_lines(); // so we can say how many were cut
-
-    'hunks: for hunk in &d.hunks {
-        if printed == MAX_DIFF_LINES {
-            break;
-        }
-        println!("{CYAN}{}{RESET}", hunk_header(hunk));
-        printed += 1;
-
-        for line in hunk {
-            if printed == MAX_DIFF_LINES {
-                break 'hunks;
-            }
-            let (color, prefix) = match line.kind {
-                LineKind::Added => (GREEN, '+'),
-                LineKind::Removed => (RED, '-'),
-                LineKind::Context => (DIM, ' '),
-            };
-            println!("{color}{prefix}{}{RESET}", line.text);
-            printed += 1;
-        }
-    }
-    if printed < total {
-        println!("{DIM}… {} more lines{RESET}", total - printed);
-    }
 }

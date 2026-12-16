@@ -1,0 +1,122 @@
+// `--log` mode: the only place in Rewind that prints to stdout/stderr.
+//
+// The full-screen UI owns the terminal, so anything printed while it is up
+// would scroll the screen and stack copies of it. Keeping every print in this
+// file lets tests/no_prints.rs check that rule automatically. In the TUI,
+// messages go through `WatchMsg` -> `App` and appear in the status bar.
+
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::time::Duration;
+
+use crate::diff::{self, LineKind, diff_text, hunk_header};
+use crate::snapshot::History;
+use crate::watcher::WatchMsg;
+
+// Plain ANSI escape codes: terminals treat these byte sequences as colors.
+const GREEN: &str = "\x1b[32m";
+const RED: &str = "\x1b[31m";
+const CYAN: &str = "\x1b[36m";
+const DIM: &str = "\x1b[2m";
+const RESET: &str = "\x1b[0m";
+const MAX_DIFF_LINES: usize = 40;
+
+// The old stdout mode, kept for debugging. It uses the same worker thread,
+// so files are read in exactly one place.
+pub fn run_log(
+    root: &Path,
+    rx: &Receiver<WatchMsg>,
+    stop: &Arc<AtomicBool>,
+    show_diff: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    // Ctrl+C just sets the same stop flag the worker uses. The closure gets
+    // its own Arc (`move` transfers ownership of that clone into it).
+    let stop_for_handler = Arc::clone(stop);
+    ctrlc::set_handler(move || stop_for_handler.store(true, Ordering::Relaxed))?;
+    println!("Watching {} (Ctrl+C to stop)", root.display());
+
+    let mut history = History::new();
+    while !stop.load(Ordering::Relaxed) {
+        match rx.recv_timeout(Duration::from_millis(100)) {
+            Ok(msg) => log_msg(msg, &mut history, show_diff),
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    while let Ok(msg) = rx.try_recv() {
+        log_msg(msg, &mut history, show_diff);
+    }
+    println!(
+        "Recorded {} snapshots across {} files",
+        history.snapshots.len(),
+        history.files_with_snapshots()
+    );
+    println!("Stopping.");
+    Ok(())
+}
+
+fn log_msg(msg: WatchMsg, history: &mut History, show_diff: bool) {
+    // `match` on an enum: Rust makes us handle every variant.
+    match msg {
+        WatchMsg::BaselineFile(path, text) => history.set_baseline(path, text),
+        WatchMsg::BaselineDone(n) => println!("Baseline: {n} files"),
+        WatchMsg::Changed(path, contents) => {
+            if let Some(snap) = history.record(&path, contents) {
+                let id = snap.id;
+                print_snapshot(history, id, show_diff);
+            }
+        }
+        WatchMsg::Skipped(path) => println!("skipped binary/large: {}", path.display()),
+        WatchMsg::Error(e) => eprintln!("watch error: {e}"),
+    }
+}
+
+fn print_snapshot(history: &History, id: usize, show_diff: bool) {
+    let Some(snap) = history.get(id) else { return };
+    let d = diff_text(
+        history.before(id).unwrap_or(""),
+        snap.contents.as_deref().unwrap_or(""),
+    );
+    println!(
+        "#{id} {} {} {} +{} -{}",
+        snap.time.format("%H:%M:%S"),
+        snap.kind.label(),
+        snap.path.display(),
+        d.added,
+        d.removed
+    );
+    if show_diff {
+        print_diff(&d);
+    }
+}
+
+fn print_diff(d: &diff::FileDiff) {
+    let mut printed = 0;
+    let total = d.rendered_lines(); // so we can say how many were cut
+
+    'hunks: for hunk in &d.hunks {
+        if printed == MAX_DIFF_LINES {
+            break;
+        }
+        println!("{CYAN}{}{RESET}", hunk_header(hunk));
+        printed += 1;
+
+        for line in hunk {
+            if printed == MAX_DIFF_LINES {
+                break 'hunks;
+            }
+            let (color, prefix) = match line.kind {
+                LineKind::Added => (GREEN, '+'),
+                LineKind::Removed => (RED, '-'),
+                LineKind::Context => (DIM, ' '),
+            };
+            println!("{color}{prefix}{}{RESET}", line.text);
+            printed += 1;
+        }
+    }
+    if printed < total {
+        println!("{DIM}… {} more lines{RESET}", total - printed);
+    }
+}

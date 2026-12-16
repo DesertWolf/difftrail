@@ -12,8 +12,8 @@ use crate::watcher::WatchMsg;
 
 // How far Shift+arrow / H / L jump along the timeline.
 const JUMP: usize = 10;
-// How long an error stays in the status bar.
-const ERROR_TTL: Duration = Duration::from_secs(5);
+// How long a notice stays in the status bar.
+const NOTICE_TTL: Duration = Duration::from_secs(5);
 
 pub struct App {
     pub history: History,
@@ -31,8 +31,16 @@ pub struct App {
     // Baseline loading progress, for the empty diff pane.
     pub baseline_done: bool,
     pub baseline_files: usize,
-    // The latest error and when it appeared (shown in red for ERROR_TTL).
-    pub error: Option<(String, Instant)>,
+    // The latest message for the status bar and when it appeared; it fades
+    // after NOTICE_TTL. Nothing may print while the UI is up, so every message
+    // (errors, skipped files) comes through here.
+    pub notice: Option<Notice>,
+}
+
+pub struct Notice {
+    pub text: String,
+    pub is_error: bool, // errors are shown in red, other notices dim
+    pub since: Instant,
 }
 
 // One row of the file list.
@@ -64,7 +72,7 @@ impl App {
             live: true,
             baseline_done: true,
             baseline_files: 0,
-            error: None,
+            notice: None,
         }
     }
 
@@ -98,19 +106,30 @@ impl App {
                 }
                 recorded
             }
-            WatchMsg::Skipped(_) => false,
+            WatchMsg::Skipped(path) => {
+                self.set_notice(format!("skipped binary/large: {}", path.display()), false);
+                true
+            }
             WatchMsg::Error(text) => {
-                self.error = Some((text, Instant::now()));
+                self.set_notice(text, true);
                 true
             }
         }
     }
 
-    // Call once per loop pass. Clears an expired error; true if it did.
+    fn set_notice(&mut self, text: String, is_error: bool) {
+        self.notice = Some(Notice {
+            text,
+            is_error,
+            since: Instant::now(),
+        });
+    }
+
+    // Call once per loop pass. Clears an expired notice; true if it did.
     pub fn tick(&mut self) -> bool {
-        match &self.error {
-            Some((_, since)) if since.elapsed() >= ERROR_TTL => {
-                self.error = None;
+        match &self.notice {
+            Some(n) if n.since.elapsed() >= NOTICE_TTL => {
+                self.notice = None;
                 true
             }
             _ => false,
@@ -554,9 +573,8 @@ mod tests {
         assert!(change(&mut app, "a.txt", "ONE\n"));
         let cur = app.current_diff().unwrap();
         assert_eq!((cur.id, cur.diff.added, cur.diff.removed), (1, 1, 1));
-        // Deleting an unknown file, and Skipped, don't redraw.
+        // Deleting an unknown file doesn't redraw.
         assert!(!app.apply(WatchMsg::Changed("ghost.txt".into(), None)));
-        assert!(!app.apply(WatchMsg::Skipped("bin.dat".into())));
         // Deleting a known one does.
         assert!(app.apply(WatchMsg::Changed("b.txt".into(), None)));
         assert_eq!(app.history.snapshots.len(), 2);
@@ -564,15 +582,22 @@ mod tests {
     }
 
     #[test]
-    fn errors_show_then_expire() {
+    fn errors_and_skips_become_notices_then_expire() {
         let mut app = App::loading(PathBuf::from("/proj"));
         assert!(app.apply(WatchMsg::Error("boom".into())));
-        assert!(app.error.is_some());
+        let n = app.notice.as_ref().unwrap();
+        assert!(n.is_error && n.text == "boom");
         assert!(!app.tick()); // too soon to expire
+
+        assert!(app.apply(WatchMsg::Skipped("img.png".into())));
+        let n = app.notice.as_ref().unwrap();
+        assert!(!n.is_error);
+        assert_eq!(n.text, "skipped binary/large: img.png");
+
         // Pretend it appeared 6 seconds ago.
         let past = Instant::now().checked_sub(Duration::from_secs(6)).unwrap();
-        app.error = Some(("boom".into(), past));
+        app.notice.as_mut().unwrap().since = past;
         assert!(app.tick());
-        assert!(app.error.is_none());
+        assert!(app.notice.is_none());
     }
 }

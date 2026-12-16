@@ -214,10 +214,16 @@ fn diff_line(l: &DiffLine) -> Line<'static> {
 }
 
 fn draw_status(frame: &mut Frame, area: Rect, app: &App) {
-    // A recent error replaces the normal status text, in red.
-    if let Some((error, _)) = &app.error {
+    // A recent notice replaces the normal status text: errors in red, others dim.
+    if let Some(n) = &app.notice {
+        let (prefix, style) = if n.is_error {
+            ("error: ", RED)
+        } else {
+            ("", DIM)
+        };
         frame.render_widget(
-            Paragraph::new(format!("error: {error}")).style(RED.add_modifier(Modifier::REVERSED)),
+            Paragraph::new(format!("{prefix}{}", n.text))
+                .style(style.add_modifier(Modifier::REVERSED)),
             area,
         );
         return;
@@ -301,11 +307,14 @@ mod tests {
     }
 
     #[test]
-    fn renders_error_in_status_bar() {
+    fn renders_error_and_skip_in_status_bar() {
         let mut app = App::loading(PathBuf::from("/proj"));
         app.apply(crate::watcher::WatchMsg::Error("disk on fire".into()));
         let screen = render(&app, 80, 20);
         assert!(screen.contains("error: disk on fire"));
+        app.apply(crate::watcher::WatchMsg::Skipped("pic.png".into()));
+        let screen = render(&app, 80, 20);
+        assert!(screen.contains("skipped binary/large: pic.png"));
     }
 
     #[test]
