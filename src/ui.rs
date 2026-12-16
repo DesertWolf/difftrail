@@ -12,8 +12,11 @@ use ratatui::widgets::{Block, List, ListItem, ListState, Paragraph};
 
 use crate::app::{App, FileEntry};
 use crate::diff::{DiffLine, LineKind, hunk_header};
+use crate::snapshot::ChangeKind;
+use crate::timeline::timeline_ticks;
 
 const GREEN: Style = Style::new().fg(Color::Green);
+const YELLOW: Style = Style::new().fg(Color::Yellow);
 const RED: Style = Style::new().fg(Color::Red);
 const CYAN: Style = Style::new().fg(Color::Cyan);
 const DIM: Style = Style::new().add_modifier(Modifier::DIM);
@@ -22,15 +25,75 @@ pub fn draw(frame: &mut Frame, app: &App) {
     // A Layout cuts a Rect (a rectangle of screen) into pieces using
     // constraints: Length = exactly N rows/cols, Min = at least N and takes
     // the rest, Percentage = a share of the space.
-    let [main, status] =
-        Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(frame.area());
+    let [main, timeline, status] = Layout::vertical([
+        Constraint::Min(0),
+        Constraint::Length(2),
+        Constraint::Length(1),
+    ])
+    .areas(frame.area());
     let [left, right] =
         Layout::horizontal([Constraint::Percentage(30), Constraint::Percentage(70)]).areas(main);
 
     let files = app.files();
     draw_file_list(frame, left, app, &files);
     draw_diff(frame, right, app);
+    draw_timeline(frame, timeline, app);
     draw_status(frame, status, app);
+}
+
+// Two lines: a row of ticks, then "where am I" text and the "N new" badge.
+fn draw_timeline(frame: &mut Frame, area: Rect, app: &App) {
+    let [ticks_row, info_row] =
+        Layout::vertical([Constraint::Length(1), Constraint::Length(1)]).areas(area);
+
+    // Line 1: one coloured tick per snapshot (or bucket), blank for gaps.
+    // `timeline_ticks` does the maths; we only turn its answer into Spans.
+    let ticks = timeline_ticks(
+        &app.history.snapshots,
+        app.playhead,
+        ticks_row.width as usize,
+    );
+    let spans: Vec<Span> = ticks
+        .iter()
+        .map(|t| match t.kind {
+            None => Span::raw(" "),
+            Some(kind) => {
+                let color = match kind {
+                    ChangeKind::Created => GREEN,
+                    ChangeKind::Modified => YELLOW,
+                    ChangeKind::Deleted => RED,
+                };
+                if t.is_playhead {
+                    // Reversed colours + a heavier glyph make the playhead pop.
+                    Span::styled("┃", color.add_modifier(Modifier::REVERSED))
+                } else {
+                    Span::styled("│", color)
+                }
+            }
+        })
+        .collect();
+    frame.render_widget(Paragraph::new(Line::from(spans)), ticks_row);
+
+    // Line 2: left = position, right = badge. Two paragraphs on the same row.
+    let left = match app.playhead_snapshot() {
+        Some(snap) => format!(
+            "#{}/{} · {} · {}",
+            snap.id,
+            app.history.snapshots.len(),
+            snap.time.format("%H:%M:%S"),
+            snap.path.display()
+        ),
+        None => "no snapshots yet".to_string(),
+    };
+    frame.render_widget(Paragraph::new(left), info_row);
+    let newer = app.newer_count();
+    if newer > 0 {
+        frame.render_widget(
+            Paragraph::new(Span::styled(format!("{newer} new →"), YELLOW))
+                .alignment(Alignment::Right),
+            info_row,
+        );
+    }
 }
 
 fn draw_file_list(frame: &mut Frame, area: Rect, app: &App, files: &[FileEntry]) {
@@ -146,7 +209,7 @@ fn diff_line(l: &DiffLine) -> Line<'static> {
 
 fn draw_status(frame: &mut Frame, area: Rect, app: &App) {
     let text = format!(
-        "watching {} · {} snapshots · ↑↓ select  j/k scroll  q quit",
+        "watching {} · {} snapshots · ↑↓ file  ←→ time  j/k scroll  q quit",
         app.root.display(),
         app.history.snapshots.len()
     );
@@ -199,7 +262,9 @@ mod tests {
         assert!(screen.contains("b.txt · snapshot #2 · created"));
         assert!(screen.contains("+hello"));
         assert!(screen.contains("@@ -0,0 +1,2 @@"));
-        assert!(screen.contains("watching /proj · 2 snapshots · ↑↓ select  j/k scroll  q quit"));
+        assert!(
+            screen.contains("watching /proj · 2 snapshots · ↑↓ file  ←→ time  j/k scroll  q quit")
+        );
     }
 
     #[test]
@@ -208,5 +273,49 @@ mod tests {
         let screen = render(&app, 80, 20);
         assert!(screen.contains("Waiting for changes…"));
         assert!(screen.contains("0 snapshots"));
+    }
+
+    // Fake session: 6 snapshots over 3 files, with a pause before #4 and #6.
+    fn fake_app() -> App {
+        use chrono::{Local, TimeZone};
+        let mut h = History::new();
+        h.set_baseline(PathBuf::from("src/a.txt"), "one\ntwo\nthree\n".into());
+        let rec = |h: &mut History, path: &str, text: Option<&str>| {
+            h.record(Path::new(path), text.map(String::from));
+        };
+        rec(&mut h, "src/a.txt", Some("one\nTWO\nthree\n")); // 1 modified
+        rec(&mut h, "notes.md", Some("# Notes\n")); // 2 created
+        rec(&mut h, "src/a.txt", Some("one\nTWO\nthree\nfour\n")); // 3 modified
+        rec(&mut h, "src/b.rs", Some("fn main() {}\n")); // 4 created
+        rec(&mut h, "notes.md", Some("# Notes\n- todo\n")); // 5 modified
+        rec(&mut h, "src/b.rs", None); // 6 deleted
+        // Give them fixed, spread-out times so the output is predictable.
+        let secs = [0, 1, 2, 10, 11, 20];
+        for (snap, s) in h.snapshots.iter_mut().zip(secs) {
+            snap.time = Local.with_ymd_and_hms(2026, 12, 15, 22, 15, 19).unwrap()
+                + chrono::TimeDelta::seconds(s);
+        }
+        let mut app = App::new(PathBuf::from("/proj"), h);
+        app.set_playhead(2); // snapshot #3
+        app
+    }
+
+    #[test]
+    fn renders_timeline_with_playhead_at_3() {
+        let app = fake_app();
+        let screen = render(&app, 100, 24);
+        println!("{screen}");
+
+        // Only files changed up to #3, with totals as of #3; ● on #3's file.
+        assert!(screen.contains("● src/a.txt +2 -1"));
+        assert!(screen.contains("notes.md +1 -0"));
+        assert!(!screen.contains("b.rs +"));
+        // Diff pane shows snapshot #3 against #1.
+        assert!(screen.contains("src/a.txt · snapshot #3 · modified"));
+        assert!(screen.contains("+four"));
+        // Timeline: ticks (blank gaps before #4 and #6), info line, badge.
+        assert!(screen.contains("││┃ ││ │"), "ticks with gaps:\n{screen}");
+        assert!(screen.contains("#3/6 · 22:15:21 · src/a.txt"));
+        assert!(screen.contains("3 new →"));
     }
 }

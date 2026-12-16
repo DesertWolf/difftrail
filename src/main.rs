@@ -12,6 +12,7 @@
 mod app;
 mod diff;
 mod snapshot;
+mod timeline;
 mod ui;
 
 use std::collections::{BTreeSet, HashSet};
@@ -177,10 +178,8 @@ fn run_tui(
         }
 
         if debounce.ready() {
-            let before = app.selection_key();
-            // We drop the returned ids: the UI reads `history` directly.
+            // New snapshots don't move the playhead, so the screen stays put.
             process_batch(root, debounce.take(), &mut app.history, &mut warned);
-            app.restore_selection(before);
         }
     }
     Ok(())
@@ -405,3 +404,5 @@ fn is_ignored(rel: &Path) -> bool {
     rel.components()
         .any(|c| IGNORED.iter().any(|name| c.as_os_str() == *name))
 }
+
+// just making some changes to test the snapshot functionality

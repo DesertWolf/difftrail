@@ -2,7 +2,7 @@
 // Everything is private to this file unless marked `pub` ("public"), so we mark
 // the things main.rs needs to use.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Local};
@@ -68,13 +68,38 @@ impl History {
         self.latest.insert(path, contents);
     }
 
-    // The contents of a file at startup / right now (None if it didn't / doesn't exist).
+    // The contents of a file at startup (None if it didn't exist).
     pub fn baseline_of(&self, path: &Path) -> Option<&str> {
         self.baseline.get(path).map(|s| s.as_str())
     }
 
-    pub fn current_of(&self, path: &Path) -> Option<&str> {
-        self.latest.get(path).map(|s| s.as_str())
+    // ---- "as of" helpers, used by the timeline ----
+    // `upto_id` is a snapshot id (they start at 1). Id N lives at index N - 1,
+    // so the snapshots up to and including id N are the slice `[..N]`.
+    // `.min(len)` keeps the slice end inside the Vec: slicing past the end
+    // would panic, and `usize` can't go below 0 either, so we clamp instead.
+    fn upto(&self, upto_id: usize) -> &[Snapshot] {
+        &self.snapshots[..upto_id.min(self.snapshots.len())]
+    }
+
+    // Paths with at least one snapshot whose id is <= upto_id, most recently
+    // changed first.
+    pub fn files_at(&self, upto_id: usize) -> Vec<&Path> {
+        let mut seen: HashSet<&Path> = HashSet::new();
+        let mut out = Vec::new();
+        // `.rev()` walks newest-first, so the first time we meet a path is
+        // its newest snapshot; `insert` returns true only that first time.
+        for snap in self.upto(upto_id).iter().rev() {
+            if seen.insert(snap.path.as_path()) {
+                out.push(snap.path.as_path());
+            }
+        }
+        out
+    }
+
+    // The newest snapshot of `path` with id <= upto_id.
+    pub fn latest_for(&self, path: &Path, upto_id: usize) -> Option<&Snapshot> {
+        self.upto(upto_id).iter().rev().find(|s| s.path == path)
     }
 
     // Look up a snapshot by id. Ids start at 1, so id N is at index N - 1.
@@ -224,6 +249,40 @@ mod tests {
         h.record(&p("a.txt"), Some("y".into())); // 3
         assert_eq!(h.before(2), Some("x"));
         assert_eq!(h.before(3), None);
+    }
+
+    fn history_of_six() -> History {
+        let mut h = History::new();
+        h.record(&p("a.txt"), Some("1".into())); // 1
+        h.record(&p("b.txt"), Some("1".into())); // 2
+        h.record(&p("a.txt"), Some("2".into())); // 3
+        h.record(&p("c.txt"), Some("1".into())); // 4
+        h.record(&p("b.txt"), None); // 5
+        h.record(&p("a.txt"), Some("3".into())); // 6
+        h
+    }
+
+    #[test]
+    fn files_at_lists_recent_first_up_to_id() {
+        let h = history_of_six();
+        assert_eq!(h.files_at(3), [p("a.txt"), p("b.txt")]);
+        assert_eq!(h.files_at(4), [p("c.txt"), p("a.txt"), p("b.txt")]);
+        assert_eq!(h.files_at(6), [p("a.txt"), p("b.txt"), p("c.txt")]);
+        assert!(h.files_at(0).is_empty());
+        assert_eq!(h.files_at(999).len(), 3); // past the end is clamped
+    }
+
+    #[test]
+    fn latest_for_respects_the_playhead() {
+        let h = history_of_six();
+        assert_eq!(h.latest_for(&p("a.txt"), 2).unwrap().id, 1);
+        assert_eq!(h.latest_for(&p("a.txt"), 5).unwrap().id, 3);
+        assert_eq!(h.latest_for(&p("a.txt"), 6).unwrap().id, 6);
+        assert!(h.latest_for(&p("c.txt"), 3).is_none()); // not created yet
+        assert_eq!(
+            h.latest_for(&p("b.txt"), 5).unwrap().kind,
+            ChangeKind::Deleted
+        );
     }
 
     #[test]
