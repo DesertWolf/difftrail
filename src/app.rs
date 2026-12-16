@@ -8,7 +8,9 @@ use std::time::{Duration, Instant};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use crate::diff::{FileDiff, diff_text};
+use crate::plural;
 use crate::snapshot::{ChangeKind, History, Snapshot};
+use crate::store::SavedInfo;
 use crate::turns::{self, DEFAULT_GAP, Turn};
 use crate::watcher::WatchMsg;
 
@@ -63,6 +65,8 @@ pub struct App {
     // after NOTICE_TTL. Nothing may print while the UI is up, so every message
     // (errors, skipped files) comes through here.
     pub notice: Option<Notice>,
+    // Where history is saved and how big it is; None with `--no-save`.
+    pub saved: Option<SavedInfo>,
 }
 
 pub struct Notice {
@@ -77,6 +81,8 @@ pub struct CurrentDiff {
     // The snapshot shown, or None for a pre-existing change that has no
     // snapshot (it was already different from the baseline at launch).
     pub id: Option<usize>,
+    // The snapshot was found when a saved session was reopened.
+    pub offline: bool,
     pub kind: ChangeKind,
     pub mode: CompareMode,
     // (this turn's number, how many turns), both counting from 1.
@@ -105,12 +111,27 @@ impl App {
             baseline_files: 0,
             head_files: 0,
             notice: None,
+            saved: None,
         }
     }
 
     // Builder-style setter: `App::loading(root).with_turn_gap(gap)`.
     pub fn with_turn_gap(mut self, gap: Duration) -> Self {
         self.turn_gap = gap;
+        self
+    }
+
+    pub fn with_saved(mut self, saved: Option<SavedInfo>) -> Self {
+        self.saved = saved;
+        self
+    }
+
+    // Messages about startup (a resumed session, HEAD moved, ...) shown
+    // together in the status bar for a few seconds.
+    pub fn with_notes(mut self, notes: &[String]) -> Self {
+        if !notes.is_empty() {
+            self.set_notice(notes.join(" · "), false);
+        }
         self
     }
 
@@ -145,8 +166,27 @@ impl App {
                 self.baseline_done = true;
                 self.baseline_files = files;
                 if let Some(note) = note {
-                    self.set_notice(note, false);
+                    self.add_to_notice(note);
                 }
+                true
+            }
+            WatchMsg::OfflineChanged(path, contents) => {
+                let recorded = self.history.record_offline(&path, contents).is_some();
+                if recorded && self.live {
+                    self.follow_newest();
+                }
+                recorded
+            }
+            WatchMsg::CaughtUp { changed: n } => {
+                let text = if n == 0 {
+                    format!(
+                        "resumed: {}, no changes while closed",
+                        plural::count(self.history.snapshots.len(), "snapshot")
+                    )
+                } else {
+                    format!("resumed: {} while closed", plural::count(n, "change"))
+                };
+                self.add_to_notice(text);
                 true
             }
             WatchMsg::Changed(path, contents) => {
@@ -176,6 +216,18 @@ impl App {
         });
     }
 
+    // Add to the current notice if it is still showing, so several startup
+    // messages can be read together instead of replacing each other.
+    fn add_to_notice(&mut self, text: String) {
+        let text = match &self.notice {
+            Some(n) if !n.is_error && n.since.elapsed() < NOTICE_TTL => {
+                format!("{} · {text}", n.text)
+            }
+            _ => text,
+        };
+        self.set_notice(text, false);
+    }
+
     // Call once per loop pass. Clears an expired notice; true if it did.
     pub fn tick(&mut self) -> bool {
         let mut changed = false;
@@ -199,7 +251,7 @@ impl App {
         if !self.live {
             return false;
         }
-        match self.history.snapshots.last() {
+        match self.history.snapshots.last().filter(|s| !s.offline) {
             // `to_std` fails if the clock went backwards: then, not editing.
             Some(last) => (chrono::Local::now() - last.time)
                 .to_std()
@@ -375,6 +427,7 @@ impl App {
         Some(CurrentDiff {
             path: path.to_path_buf(),
             id,
+            offline: snap.is_some_and(|s| s.offline),
             kind,
             mode: self.mode,
             turn: self.turn_position(),
@@ -1223,5 +1276,89 @@ mod tests {
         assert_eq!(app.history.baseline_label(), "start");
         let n = app.notice.as_ref().unwrap();
         assert!(!n.is_error && n.text.contains("git not found"));
+    }
+
+    // A resumed App: two saved snapshots, then the worker's catch-up messages.
+    fn resumed_app() -> App {
+        let mut h = History::new();
+        h.set_start(PathBuf::from("a.txt"), "one\n".into());
+        h.finish_baseline(crate::snapshot::BaselineSource::Start);
+        h.record(Path::new("a.txt"), Some("two\n".into()));
+        h.record(Path::new("b.txt"), Some("bee\n".into()));
+        App::new(PathBuf::from("/proj"), h)
+    }
+
+    #[test]
+    fn offline_changes_become_flagged_snapshots_after_the_saved_ones() {
+        let mut app = resumed_app();
+        assert!(app.apply(WatchMsg::OfflineChanged(
+            "a.txt".into(),
+            Some("three\n".into())
+        )));
+        assert!(app.apply(WatchMsg::OfflineChanged("b.txt".into(), None)));
+        // The same contents as the session ended with: nothing to record.
+        assert!(!app.apply(WatchMsg::OfflineChanged(
+            "a.txt".into(),
+            Some("three\n".into())
+        )));
+        let flags: Vec<bool> = app.history.snapshots.iter().map(|s| s.offline).collect();
+        assert_eq!(flags, [false, false, true, true]);
+        // Live mode follows the newest, and the diff title can say "while closed".
+        assert_eq!(app.playhead, 3);
+        let cur = app.current_diff().unwrap();
+        assert!(cur.offline);
+        assert_eq!(cur.kind, ChangeKind::Deleted);
+        app.set_playhead(1);
+        assert!(!app.current_diff().unwrap().offline);
+    }
+
+    #[test]
+    fn caught_up_says_how_many_changes_were_found_with_plural_words() {
+        for (n, expect) in [
+            (0, "resumed: 2 snapshots, no changes while closed"),
+            (1, "resumed: 1 change while closed"),
+            (3, "resumed: 3 changes while closed"),
+        ] {
+            let mut app = resumed_app();
+            assert!(app.apply(WatchMsg::CaughtUp { changed: n }));
+            assert_eq!(app.notice.as_ref().unwrap().text, expect);
+        }
+        let mut one = History::new();
+        one.record(Path::new("a.txt"), Some("x".into()));
+        let mut app = App::new(PathBuf::from("/p"), one);
+        app.apply(WatchMsg::CaughtUp { changed: 0 });
+        assert_eq!(
+            app.notice.as_ref().unwrap().text,
+            "resumed: 1 snapshot, no changes while closed"
+        );
+    }
+
+    #[test]
+    fn startup_notes_are_shown_together_and_a_later_note_is_added() {
+        let mut app = resumed_app().with_notes(&[
+            "added .rewind/ to .git/info/exclude".to_string(),
+            "HEAD moved since this session: a1b2c3d → e4f5a6b".to_string(),
+        ]);
+        app.apply(WatchMsg::CaughtUp { changed: 1 });
+        let text = app.notice.as_ref().unwrap().text.clone();
+        assert!(
+            text.contains("added .rewind/ to .git/info/exclude"),
+            "{text}"
+        );
+        assert!(text.contains("a1b2c3d → e4f5a6b"), "{text}");
+        assert!(text.ends_with("resumed: 1 change while closed"), "{text}");
+    }
+
+    #[test]
+    fn an_offline_snapshot_does_not_count_as_editing() {
+        let mut app = resumed_app();
+        app.history.record(Path::new("z.txt"), Some("fresh".into()));
+        assert!(app.is_editing()); // a live snapshot just now
+        let mut app = resumed_app();
+        app.apply(WatchMsg::OfflineChanged(
+            "z.txt".into(),
+            Some("found".into()),
+        ));
+        assert!(!app.is_editing());
     }
 }

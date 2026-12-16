@@ -62,7 +62,7 @@ fn check(project: &Path, home: &Path) {
     });
     assert_eq!(snapshot_paths(&stdout), ["new.txt"], "{stdout}");
     // Baseline: only plain.txt (old.secret was excluded).
-    assert!(stdout.contains("Baseline: 1 files"), "{stdout}");
+    assert!(stdout.contains("Baseline: 1 file"), "{stdout}");
 }
 
 #[test]

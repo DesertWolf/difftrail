@@ -13,6 +13,8 @@ pub struct Tick {
     pub is_playhead: bool,
     // Is (part of) this tick inside the turn the playhead is in?
     pub in_turn: bool,
+    // Found when a saved session was reopened (drawn dim).
+    pub offline: bool,
 }
 
 // One tick per snapshot if it fits in `width` columns; otherwise snapshots
@@ -65,6 +67,7 @@ fn build(
                 kind: None,
                 is_playhead: false,
                 in_turn: false,
+                offline: false,
             });
         }
         let start = i * bucket;
@@ -74,6 +77,7 @@ fn build(
             is_playhead: (start..=end).contains(&playhead),
             // Two ranges overlap when each starts before the other ends.
             in_turn: turn.is_some_and(|(a, b)| start <= b && a <= end),
+            offline: last.offline,
         });
         prev_last = Some(last);
     }
@@ -97,6 +101,7 @@ mod tests {
                 kind: *kind,
                 contents: None,
                 time: start + TimeDelta::seconds(*secs),
+                offline: false,
             })
             .collect()
     }
@@ -175,5 +180,25 @@ mod tests {
     fn empty_or_zero_width() {
         assert!(timeline_ticks(&[], 0, 10, GAP, None).is_empty());
         assert!(timeline_ticks(&snaps(&[(C, 0)]), 0, 0, GAP, None).is_empty());
+    }
+
+    #[test]
+    fn offline_snapshots_are_marked_and_get_a_gap_before_them() {
+        let mut snaps = snaps(&[
+            (ChangeKind::Modified, 0),
+            (ChangeKind::Modified, 1),
+            (ChangeKind::Created, 1),
+        ]);
+        snaps[2].offline = true;
+        let ticks = timeline_ticks(&snaps, 2, 20, Duration::from_secs(3), None);
+        let shape: Vec<(bool, bool)> = ticks
+            .iter()
+            .map(|t| (t.kind.is_some(), t.offline))
+            .collect();
+        // two live ticks, a blank gap, then the offline one.
+        assert_eq!(
+            shape,
+            [(true, false), (true, false), (false, false), (true, true)]
+        );
     }
 }

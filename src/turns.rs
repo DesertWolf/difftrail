@@ -31,6 +31,11 @@ pub const DEFAULT_GAP: Duration = Duration::from_secs(3);
 // negative, so `to_std()` returns an `Err` for those. We treat that as "no
 // gap" instead of panicking: a clock jump never starts a turn.
 pub fn is_gap(prev: &Snapshot, next: &Snapshot, gap: Duration) -> bool {
+    // Changes found when a saved session was reopened are never part of the
+    // turn before them, however soon after it Rewind was started again.
+    if next.offline && !prev.offline {
+        return true;
+    }
     (next.time - prev.time)
         .to_std()
         .map(|elapsed| elapsed >= gap)
@@ -153,6 +158,7 @@ mod tests {
                 kind: ChangeKind::Modified,
                 contents: Some(String::new()),
                 time: start + TimeDelta::milliseconds(*ms),
+                offline: false,
             })
             .collect()
     }
@@ -282,5 +288,16 @@ mod tests {
         assert_eq!((s.added, s.removed), (1, 1));
         // An index past the end of the turn is clamped, not a panic.
         assert_eq!(summarize(&h, &turn, 99), summarize(&h, &turn, 3));
+    }
+
+    #[test]
+    fn offline_changes_never_join_the_turn_before_them() {
+        let mut snaps = snaps_at(&[0, 100, 200, 300]);
+        // Found 100 ms after the last live snapshot: well inside the gap.
+        snaps[2].offline = true;
+        snaps[3].offline = true;
+        let turns = group_turns(&snaps, Duration::from_secs(3));
+        let ranges: Vec<(usize, usize)> = turns.iter().map(|t| (t.first, t.last)).collect();
+        assert_eq!(ranges, [(0, 1), (2, 3)]);
     }
 }

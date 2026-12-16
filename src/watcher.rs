@@ -7,7 +7,7 @@
 // Instead History lives on the main thread and the worker *sends* it plain
 // data (Strings and paths) through a channel, so no locks are needed.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io;
 use std::panic::{self, AssertUnwindSafe};
@@ -24,6 +24,7 @@ use crate::debuglog;
 use crate::git::{Baseline, Repo};
 use crate::rules::{self, Rules};
 use crate::snapshot::BaselineSource;
+use crate::store::hash_text;
 
 const MAX_FILE_SIZE: u64 = 1024 * 1024; // 1 MB
 const QUIET_PERIOD: Duration = Duration::from_millis(150);
@@ -47,6 +48,13 @@ pub enum WatchMsg {
     },
     // The file as it is now: `None` means it no longer exists.
     Changed(PathBuf, Option<String>),
+    // Like `Changed`, but found by comparing the disk with a saved session
+    // when it was reopened: the edit happened while Rewind was closed.
+    OfflineChanged(PathBuf, Option<String>),
+    // The comparison with the saved session is finished.
+    CaughtUp {
+        changed: usize,
+    },
     // A binary or too-large file (sent once per path).
     Skipped(PathBuf),
     Error(String),
@@ -65,10 +73,28 @@ impl WatchMsg {
             } => format!("baseline done: {files} files, {source:?}, note {note:?}"),
             WatchMsg::Changed(p, Some(t)) => format!("changed {} ({} bytes)", p.display(), t.len()),
             WatchMsg::Changed(p, None) => format!("gone {}", p.display()),
+            WatchMsg::OfflineChanged(p, text) => {
+                format!(
+                    "offline change {} (exists: {})",
+                    p.display(),
+                    text.is_some()
+                )
+            }
+            WatchMsg::CaughtUp { changed } => format!("caught up: {changed} offline changes"),
             WatchMsg::Skipped(p) => format!("skipped {}", p.display()),
             WatchMsg::Error(e) => format!("error: {e}"),
         }
     }
+}
+
+// How the worker begins.
+pub enum Startup {
+    // A new session: read every file (and HEAD, in git mode) as the baseline.
+    Fresh(Baseline),
+    // Resuming a saved session. History already holds the old files, so
+    // instead of a baseline the worker only checks what changed since.
+    // `known` maps each file the session has to the hash of its latest text.
+    Resume { known: HashMap<PathBuf, String> },
 }
 
 // Start the worker thread. Returns the receiving end of the channel and a
@@ -81,7 +107,7 @@ impl WatchMsg {
 pub fn spawn(
     root: PathBuf,
     stop: Arc<AtomicBool>,
-    baseline: Baseline,
+    startup: Startup,
 ) -> io::Result<(Receiver<WatchMsg>, JoinHandle<()>)> {
     // A channel is a one-way pipe: `tx` (Sender) goes to the worker, `rx`
     // (Receiver) stays with the caller.
@@ -96,8 +122,7 @@ pub fn spawn(
             // `catch_unwind` turns a panic inside the worker into a value, so
             // a bug here shows up as a status-bar error instead of killing
             // the thread silently (or, worse, the whole screen).
-            let outcome =
-                panic::catch_unwind(AssertUnwindSafe(|| run(&root, &stop, &tx, baseline)));
+            let outcome = panic::catch_unwind(AssertUnwindSafe(|| run(&root, &stop, &tx, startup)));
             let problem = match outcome {
                 Ok(Ok(())) => return,
                 Ok(Err(e)) => e.to_string(),
@@ -125,7 +150,7 @@ fn run(
     root: &Path,
     stop: &AtomicBool,
     tx: &Sender<WatchMsg>,
-    baseline: Baseline,
+    startup: Startup,
 ) -> Result<(), BoxError> {
     // notify gets its own channel; we read from it here and debounce.
     let (ev_tx, ev_rx) = mpsc::channel();
@@ -136,18 +161,22 @@ fn run(
     watcher.watch(root, RecursiveMode::Recursive)?;
 
     let mut warned: HashSet<PathBuf> = HashSet::new();
-    let files = start_files(root, tx, &mut warned, stop)?;
-
-    // Then, in git mode, what HEAD had. Either way we say when we're done.
-    let (source, note) = match baseline {
-        Baseline::Start { note } => (BaselineSource::Start, note),
-        Baseline::Git(repo) => load_git_baseline(root, &repo, tx, stop),
-    };
-    tx.send(WatchMsg::BaselineDone {
-        files,
-        source,
-        note,
-    })?;
+    match startup {
+        Startup::Fresh(baseline) => {
+            let files = start_files(root, tx, &mut warned, stop)?;
+            // Then, in git mode, what HEAD had. Either way we say when we're done.
+            let (source, note) = match baseline {
+                Baseline::Start { note } => (BaselineSource::Start, note),
+                Baseline::Git(repo) => load_git_baseline(root, &repo, tx, stop),
+            };
+            tx.send(WatchMsg::BaselineDone {
+                files,
+                source,
+                note,
+            })?;
+        }
+        Startup::Resume { known } => catch_up(root, &known, tx, &mut warned, stop)?,
+    }
 
     let mut debounce = Debounce::new(root);
     // `Ordering::Relaxed` is the simplest memory ordering; fine for a flag.
@@ -164,6 +193,63 @@ fn run(
             }
         }
     }
+    Ok(())
+}
+
+// Compare the disk with what a saved session ended with. Every difference is
+// sent as an `OfflineChanged`: edits made while Rewind was not running.
+fn catch_up(
+    root: &Path,
+    known: &HashMap<PathBuf, String>,
+    tx: &Sender<WatchMsg>,
+    warned: &mut HashSet<PathBuf>,
+    stop: &AtomicBool,
+) -> Result<(), BoxError> {
+    // Cheap check first: only files whose hash differs are sent at all.
+    let differs = |rel: &Path, text: &str| known.get(rel).is_none_or(|h| *h != hash_text(text));
+    let mut changes: Vec<(PathBuf, Option<String>)> = Vec::new();
+    let mut seen: HashSet<PathBuf> = HashSet::new();
+
+    // 1. Every file on disk now (new files and modified ones).
+    rules::walk_files(root, true, |path| {
+        if stop.load(Ordering::Relaxed) {
+            return;
+        }
+        let Ok(rel) = path.strip_prefix(root) else {
+            return;
+        };
+        seen.insert(rel.to_path_buf());
+        match read_file(&path) {
+            Ok(ReadResult::Text(text)) if differs(rel, &text) => {
+                changes.push((rel.to_path_buf(), Some(text)));
+            }
+            Ok(ReadResult::TooBigOrBinary) if warned.insert(rel.to_path_buf()) => {
+                let _ = tx.send(WatchMsg::Skipped(rel.to_path_buf()));
+            }
+            Ok(_) => {}
+            Err(e) => debuglog::write(format!("catch-up: cannot read {}: {e}", path.display())),
+        }
+    });
+
+    // 2. Files the session had that the walk didn't see: deleted, or just
+    // ignored by the rules now. Look at the disk to tell which.
+    for rel in known.keys().filter(|rel| !seen.contains(*rel)) {
+        match read_file(&root.join(rel)) {
+            Ok(ReadResult::Missing | ReadResult::Skip) => changes.push((rel.clone(), None)),
+            Ok(ReadResult::Text(text)) if differs(rel, &text) => {
+                changes.push((rel.clone(), Some(text)));
+            }
+            _ => {}
+        }
+    }
+
+    // Sorted, so the order of the snapshots doesn't depend on the walk.
+    changes.sort();
+    let count = changes.len();
+    for (rel, text) in changes {
+        tx.send(WatchMsg::OfflineChanged(rel, text))?;
+    }
+    tx.send(WatchMsg::CaughtUp { changed: count })?;
     Ok(())
 }
 
@@ -402,7 +488,7 @@ mod tests {
         let (rx, handle) = spawn(
             root.clone(),
             Arc::clone(&stop),
-            Baseline::Start { note: None },
+            Startup::Fresh(Baseline::Start { note: None }),
         )
         .unwrap();
 
@@ -453,7 +539,12 @@ mod tests {
         baseline: Baseline,
     ) -> (App, Receiver<WatchMsg>, Arc<AtomicBool>, JoinHandle<()>) {
         let stop = Arc::new(AtomicBool::new(false));
-        let (rx, handle) = spawn(root.to_path_buf(), Arc::clone(&stop), baseline).unwrap();
+        let (rx, handle) = spawn(
+            root.to_path_buf(),
+            Arc::clone(&stop),
+            Startup::Fresh(baseline),
+        )
+        .unwrap();
         let mut app = App::loading(root.to_path_buf());
         let end = Instant::now() + Duration::from_secs(10);
         while !app.baseline_done && Instant::now() < end {
@@ -636,5 +727,86 @@ mod tests {
         assert!(app.history.launch_changes().is_empty());
         stop_worker(stop, handle);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    // ---- resuming a saved session ----
+
+    fn hashes(files: &[(&str, &str)]) -> HashMap<PathBuf, String> {
+        files
+            .iter()
+            .map(|(p, t)| (PathBuf::from(p), hash_text(t)))
+            .collect()
+    }
+
+    #[test]
+    fn resume_reports_only_what_changed_while_closed() {
+        let root = crate::git::tests::temp("watcher-resume");
+        fs::write(root.join("same.txt"), "same\n").unwrap();
+        fs::write(root.join("edited.txt"), "NEW\n").unwrap();
+        fs::write(root.join("brand-new.txt"), "hi\n").unwrap();
+        fs::write(root.join(".gitignore"), "ignored.log\n").unwrap();
+        fs::write(root.join("ignored.log"), "still here\n").unwrap();
+        // What the saved session ended with:
+        let mut known = hashes(&[
+            ("same.txt", "same\n"),
+            ("edited.txt", "OLD\n"),
+            ("deleted.txt", "bye\n"),
+            ("ignored.log", "still here\n"),
+            (".gitignore", "ignored.log\n"),
+        ]);
+        // An ignored file that is gone must still count as deleted.
+        known.insert("ignored-and-gone.log".into(), hash_text("x"));
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let (rx, handle) =
+            spawn(root.clone(), Arc::clone(&stop), Startup::Resume { known }).unwrap();
+        let msgs = collect(&rx, |m| {
+            m.iter().any(|x| matches!(x, WatchMsg::CaughtUp { .. }))
+        });
+        stop.store(true, Ordering::Relaxed);
+        handle.join().unwrap();
+
+        let offline: Vec<&WatchMsg> = msgs
+            .iter()
+            .filter(|m| matches!(m, WatchMsg::OfflineChanged(..)))
+            .collect();
+        // Sorted by path, and nothing for the unchanged or the still-present ignored file.
+        assert_eq!(
+            offline,
+            [
+                &WatchMsg::OfflineChanged("brand-new.txt".into(), Some("hi\n".into())),
+                &WatchMsg::OfflineChanged("deleted.txt".into(), None),
+                &WatchMsg::OfflineChanged("edited.txt".into(), Some("NEW\n".into())),
+                &WatchMsg::OfflineChanged("ignored-and-gone.log".into(), None),
+            ]
+        );
+        assert!(msgs.contains(&WatchMsg::CaughtUp { changed: 4 }));
+        // A resumed worker sends no baseline at all.
+        assert!(!msgs.iter().any(|m| matches!(
+            m,
+            WatchMsg::StartFile(..) | WatchMsg::BaselineFile(..) | WatchMsg::BaselineDone { .. }
+        )));
+    }
+
+    #[test]
+    fn after_catching_up_the_worker_keeps_watching() {
+        let root = crate::git::tests::temp("watcher-resume-live");
+        fs::write(root.join("a.txt"), "one\n").unwrap();
+        let known = hashes(&[("a.txt", "one\n")]);
+        let stop = Arc::new(AtomicBool::new(false));
+        let (rx, handle) =
+            spawn(root.clone(), Arc::clone(&stop), Startup::Resume { known }).unwrap();
+        let msgs = collect(&rx, |m| {
+            m.iter()
+                .any(|x| matches!(x, WatchMsg::CaughtUp { changed: 0 }))
+        });
+        assert!(msgs.contains(&WatchMsg::CaughtUp { changed: 0 }));
+        fs::write(root.join("a.txt"), "two\n").unwrap();
+        let msgs = collect(&rx, |m| {
+            m.iter().any(|x| matches!(x, WatchMsg::Changed(..)))
+        });
+        stop.store(true, Ordering::Relaxed);
+        handle.join().unwrap();
+        assert!(msgs.contains(&WatchMsg::Changed("a.txt".into(), Some("two\n".into()))));
     }
 }

@@ -12,7 +12,9 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::Duration;
 
 use crate::diff::{self, LineKind, diff_text, hunk_header};
+use crate::plural;
 use crate::snapshot::History;
+use crate::store::Saver;
 use crate::watcher::WatchMsg;
 
 // Plain ANSI escape codes: terminals treat these byte sequences as colors.
@@ -30,34 +32,55 @@ pub fn run_log(
     rx: &Receiver<WatchMsg>,
     stop: &Arc<AtomicBool>,
     show_diff: bool,
+    mut history: History,
+    saver: Option<&Saver>,
+    notes: &[String], // things worth telling the user once at startup
 ) -> Result<(), Box<dyn std::error::Error>> {
     // Ctrl+C just sets the same stop flag the worker uses. The closure gets
     // its own Arc (`move` transfers ownership of that clone into it).
     let stop_for_handler = Arc::clone(stop);
     ctrlc::set_handler(move || stop_for_handler.store(true, Ordering::Relaxed))?;
     println!("Watching {} (Ctrl+C to stop)", root.display());
+    for note in notes {
+        println!("{note}");
+    }
 
-    let mut history = History::new();
     while !stop.load(Ordering::Relaxed) {
         match rx.recv_timeout(Duration::from_millis(100)) {
-            Ok(msg) => log_msg(msg, &mut history, show_diff),
+            Ok(msg) => log_msg(msg, &mut history, show_diff, saver),
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => break,
         }
     }
     while let Ok(msg) = rx.try_recv() {
-        log_msg(msg, &mut history, show_diff);
+        log_msg(msg, &mut history, show_diff, saver);
     }
     println!(
-        "Recorded {} snapshots across {} files",
-        history.snapshots.len(),
-        history.files_with_snapshots()
+        "Recorded {} across {}",
+        plural::count(history.snapshots.len(), "snapshot"),
+        plural::count(history.files_with_snapshots(), "file")
     );
     println!("Stopping.");
     Ok(())
 }
 
-fn log_msg(msg: WatchMsg, history: &mut History, show_diff: bool) {
+fn log_msg(msg: WatchMsg, history: &mut History, show_diff: bool, saver: Option<&Saver>) {
+    // Same order as in the TUI: save start/baseline files, apply, then save
+    // whatever snapshots that produced.
+    if let Some(saver) = saver {
+        saver.observe(&msg);
+    }
+    let before = history.snapshots.len();
+    log_one(msg, history, show_diff);
+    if let Some(saver) = saver {
+        saver.save_new(&history.snapshots[before..]);
+        if let Some(problem) = saver.take_error() {
+            eprintln!("watch error: {problem}");
+        }
+    }
+}
+
+fn log_one(msg: WatchMsg, history: &mut History, show_diff: bool) {
     // `match` on an enum: Rust makes us handle every variant.
     match msg {
         WatchMsg::StartFile(path, text) => history.set_start(path, text),
@@ -69,7 +92,8 @@ fn log_msg(msg: WatchMsg, history: &mut History, show_diff: bool) {
         } => {
             history.finish_baseline(source);
             println!(
-                "Baseline: {files} files (baseline {})",
+                "Baseline: {} (baseline {})",
+                plural::count(files, "file"),
                 history.baseline_label()
             );
             if let Some(note) = note {
@@ -81,6 +105,15 @@ fn log_msg(msg: WatchMsg, history: &mut History, show_diff: bool) {
                 let id = snap.id;
                 print_snapshot(history, id, show_diff);
             }
+        }
+        WatchMsg::OfflineChanged(path, contents) => {
+            if let Some(snap) = history.record_offline(&path, contents) {
+                let id = snap.id;
+                print_snapshot(history, id, show_diff);
+            }
+        }
+        WatchMsg::CaughtUp { changed: n } => {
+            println!("Resumed: {} while closed", plural::count(n, "change"));
         }
         WatchMsg::Skipped(path) => println!("skipped binary/large: {}", path.display()),
         WatchMsg::Error(e) => eprintln!("watch error: {e}"),
@@ -94,12 +127,13 @@ fn print_snapshot(history: &History, id: usize, show_diff: bool) {
         snap.contents.as_deref().unwrap_or(""),
     );
     println!(
-        "#{id} {} {} {} +{} -{}",
+        "#{id} {} {} {} +{} -{}{}",
         snap.time.format("%H:%M:%S"),
         snap.kind.label(),
         snap.path.display(),
         d.added,
-        d.removed
+        d.removed,
+        if snap.offline { " (while closed)" } else { "" }
     );
     if show_diff {
         print_diff(&d);

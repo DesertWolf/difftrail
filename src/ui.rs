@@ -18,6 +18,7 @@ use ratatui::widgets::{Block, Clear, List, ListItem, ListState, Paragraph};
 
 use crate::app::{App, CompareMode, FileEntry};
 use crate::diff::{DiffLine, LineKind, hunk_header};
+use crate::plural;
 use crate::snapshot::ChangeKind;
 use crate::timeline::timeline_ticks;
 
@@ -90,7 +91,7 @@ pub fn draw(frame: &mut Frame, app: &App) {
     draw_timeline(frame, timeline, app);
     draw_status(frame, status, app, mode);
     if app.show_help {
-        draw_help(frame, frame.area());
+        draw_help(frame, frame.area(), app);
     }
 }
 
@@ -126,6 +127,12 @@ fn draw_timeline(frame: &mut Frame, area: Rect, app: &App) {
                 } else {
                     color
                 };
+                // Changes made while Rewind was closed are drawn dim.
+                let color = if t.offline {
+                    color.add_modifier(Modifier::DIM)
+                } else {
+                    color
+                };
                 if t.is_playhead {
                     Span::styled("┃", color.add_modifier(Modifier::REVERSED))
                 } else {
@@ -156,8 +163,8 @@ fn draw_timeline(frame: &mut Frame, area: Rect, app: &App) {
     // "turn 3/5 · 4 files · +23 -7" for the playhead's turn so far.
     let turn_info = match (app.turn_position(), app.turn_summary()) {
         (Some((n, total)), Some(summary)) => Some(format!(
-            "turn {n}/{total} · {} files · +{} -{}",
-            summary.files.len(),
+            "turn {n}/{total} · {} · +{} -{}",
+            plural::count(summary.files.len(), "file"),
             summary.added,
             summary.removed
         )),
@@ -304,9 +311,15 @@ fn draw_diff(frame: &mut Frame, area: Rect, app: &App) {
         let message = if app.baseline_done {
             "Waiting for changes…".to_string()
         } else if app.head_files > 0 {
-            format!("Loading baseline… {} files from HEAD", app.head_files)
+            format!(
+                "Loading baseline… {} from HEAD",
+                plural::count(app.head_files, "file")
+            )
         } else {
-            format!("Loading baseline… {} files", app.baseline_files)
+            format!(
+                "Loading baseline… {}",
+                plural::count(app.baseline_files, "file")
+            )
         };
         let block = Block::bordered().title(" Diff ");
         let inner = block.inner(area);
@@ -338,7 +351,13 @@ fn draw_diff(frame: &mut Frame, area: Rect, app: &App) {
         Some(id) => format!("snapshot #{id}"),
         None => "before launch".to_string(), // a pre-existing change
     };
-    let rest = format!(" · {what} · {} {mode_tag} ", current.kind.label());
+    // A change found when a saved session was reopened says so.
+    let closed = if current.offline {
+        " · while closed"
+    } else {
+        ""
+    };
+    let rest = format!(" · {what}{closed} · {} {mode_tag} ", current.kind.label());
     let path_room = (area.width as usize).saturating_sub(2 + 1 + rest.chars().count());
     let title = format!(
         " {}{rest}",
@@ -432,11 +451,12 @@ pub fn status_line(
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_else(|| full.clone());
+    let snaps = plural::count(snapshots, "snapshot");
     let lefts = [
-        format!("watching {full} · {snapshots} snapshots · baseline {baseline}"),
-        format!("watching {name} · {snapshots} snapshots · baseline {baseline}"),
-        format!("{snapshots} snapshots · baseline {baseline}"),
-        format!("{snapshots} snapshots"),
+        format!("watching {full} · {snaps} · baseline {baseline}"),
+        format!("watching {name} · {snaps} · baseline {baseline}"),
+        format!("{snaps} · baseline {baseline}"),
+        snaps.clone(),
         String::new(),
     ];
 
@@ -532,7 +552,38 @@ const BASELINE_HELP: &[&str] = &[
     "  A commit made during the session is not picked up (TODO).",
 ];
 
-fn draw_help(frame: &mut Frame, area: Rect) {
+// One line about saved history, for the help popup.
+fn saved_help(app: &App) -> String {
+    match &app.saved {
+        Some(saved) => format!(
+            "Saved in .rewind/: {} of {} (--max-history-mb); opens as it was",
+            format_size(saved.size()),
+            format_size(saved.cap_bytes)
+        ),
+        None => "Not saved (--no-save): history ends when Rewind quits".to_string(),
+    }
+}
+
+// 1234 -> "1.2 KB". Decimal units (1 KB = 1000 bytes), like most file managers.
+pub fn format_size(bytes: u64) -> String {
+    const UNITS: [&str; 4] = ["B", "KB", "MB", "GB"];
+    if bytes == u64::MAX {
+        return "no limit".to_string();
+    }
+    let mut value = bytes as f64;
+    let mut unit = 0;
+    while value >= 1000.0 && unit < UNITS.len() - 1 {
+        value /= 1000.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{bytes} B")
+    } else {
+        format!("{value:.1} {}", UNITS[unit])
+    }
+}
+
+fn draw_help(frame: &mut Frame, area: Rect, app: &App) {
     let key_width = HELP
         .iter()
         .map(|(k, _)| k.chars().count())
@@ -552,6 +603,8 @@ fn draw_help(frame: &mut Frame, area: Rect) {
         let style = if i == 0 { CYAN } else { Style::new() };
         lines.push(Line::from(Span::styled(*text, style)));
     }
+    // Where history is kept, and how much room it takes.
+    lines.push(Line::from(Span::raw(saved_help(app))));
 
     // Centre a box that fits its text, but never bigger than the screen.
     let want_w = lines.iter().map(|l| l.width()).max().unwrap_or(0) as u16 + 4;
@@ -810,7 +863,7 @@ mod tests {
         let mut app = App::loading(PathBuf::from("/proj"));
         app.apply(WatchMsg::StartFile("a".into(), "x".into()));
         let screen = render(&app, 80, 20);
-        assert!(screen.contains("Loading baseline… 1 files"));
+        assert!(screen.contains("Loading baseline… 1 file"));
         app.apply(WatchMsg::BaselineDone {
             files: 1,
             source: crate::snapshot::BaselineSource::Start,
@@ -1127,6 +1180,97 @@ mod tests {
         let mut app = App::loading(PathBuf::from("/proj"));
         app.apply(WatchMsg::StartFile("a".into(), "x".into()));
         app.apply(WatchMsg::BaselineFile("a".into(), "w".into()));
-        assert!(render(&app, 80, 20).contains("Loading baseline… 1 files from HEAD"));
+        assert!(render(&app, 80, 20).contains("Loading baseline… 1 file from HEAD"));
+    }
+
+    // A resumed App with a live snapshot and one found while closed.
+    fn resumed_app_with_offline_change() -> App {
+        let mut h = History::new();
+        h.set_start(PathBuf::from("a.txt"), "one\n".into());
+        h.finish_baseline(crate::snapshot::BaselineSource::Start);
+        h.record(Path::new("a.txt"), Some("two\n".into()));
+        let mut app = App::new(PathBuf::from("/proj"), h);
+        app.apply(WatchMsg::OfflineChanged(
+            "b.txt".into(),
+            Some("made while closed\n".into()),
+        ));
+        app
+    }
+
+    #[test]
+    fn the_diff_title_says_while_closed_for_offline_snapshots_only() {
+        let mut app = resumed_app_with_offline_change();
+        let screen = render(&app, 100, 24);
+        println!("{screen}");
+        assert!(screen.contains("b.txt · snapshot #2 · while closed · created"));
+        press(&mut app, KeyCode::Left);
+        let screen = render(&app, 100, 24);
+        assert!(screen.contains("a.txt · snapshot #1 · modified"));
+        assert!(!screen.contains("while closed"));
+    }
+
+    #[test]
+    fn offline_ticks_are_dim_with_a_gap_before_them() {
+        let app = resumed_app_with_offline_change();
+        let (w, h) = (100u16, 24u16);
+        let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+        terminal.draw(|f| draw(f, &app)).unwrap();
+        let buf = terminal.backend().buffer();
+        let row = h - 3; // the tick row: just above the 2-line timeline info and status
+        let cell = |x: u16| &buf[(x, row)];
+        // tick 1 (live), a blank gap, tick 2 (offline, the playhead).
+        assert_eq!(cell(0).symbol(), "│");
+        assert_eq!(cell(1).symbol(), " ");
+        assert_eq!(cell(2).symbol(), "┃");
+        assert!(!cell(0).modifier.contains(Modifier::DIM));
+        assert!(cell(2).modifier.contains(Modifier::DIM));
+    }
+
+    #[test]
+    fn counts_are_singular_when_there_is_one() {
+        let mut app = App::new(PathBuf::from("/proj"), History::new());
+        app.history.record(Path::new("a.txt"), Some("x\n".into()));
+        let screen = render(&app, 120, 24);
+        assert!(screen.contains("1 snapshot ·"), "{screen}");
+        assert!(!screen.contains("1 snapshots"));
+        assert!(screen.contains("turn 1/1 · 1 file · +1 -0"), "{screen}");
+        assert!(!screen.contains("1 files"));
+        // And plural for other numbers, including zero.
+        assert!(status_line(Path::new("/p"), 0, "start", 200, false).contains("0 snapshots"));
+        assert!(status_line(Path::new("/p"), 2, "start", 200, false).contains("2 snapshots"));
+    }
+
+    #[test]
+    fn the_help_shows_the_size_of_saved_history_or_that_nothing_is_saved() {
+        let mut app = App::new(PathBuf::from("/proj"), History::new());
+        press(&mut app, KeyCode::Char('?'));
+        let screen = render(&app, 100, 24);
+        assert!(screen.contains("Not saved (--no-save)"), "{screen}");
+
+        let root = crate::git::tests::temp("ui-help-size");
+        let store = crate::store::Store::new(&root);
+        let meta = crate::store::Meta::new(&root, std::time::Duration::from_secs(3));
+        let (saver, _) = crate::store::Saver::fresh(&store, meta, 200_000_000).unwrap();
+        app.saved = Some(saver.info());
+        saver.finish();
+        let screen = render(&app, 100, 24);
+        println!("{screen}");
+        assert!(screen.contains("Saved in .rewind/:"), "{screen}");
+        assert!(
+            screen.contains("of 200.0 MB (--max-history-mb)"),
+            "{screen}"
+        );
+        // The whole popup, including its close hint, fits a 24-row screen.
+        assert!(screen.contains("press any key to close"));
+    }
+
+    #[test]
+    fn sizes_are_formatted_for_people() {
+        assert_eq!(format_size(0), "0 B");
+        assert_eq!(format_size(999), "999 B");
+        assert_eq!(format_size(1_500), "1.5 KB");
+        assert_eq!(format_size(2_400_000), "2.4 MB");
+        assert_eq!(format_size(200_000_000), "200.0 MB");
+        assert_eq!(format_size(u64::MAX), "no limit");
     }
 }

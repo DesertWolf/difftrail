@@ -6,11 +6,17 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Local};
+use serde::{Deserialize, Serialize};
 
 // An `enum` is "one of these choices". A value of ChangeKind is exactly one
 // of Created, Modified or Deleted. `derive` asks Rust to write some boilerplate
 // for us: Debug (printing with {:?}), Clone (copying), PartialEq (== and assert_eq!).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+// `Serialize` / `Deserialize` come from the `serde` crate: with these two
+// derives the compiler writes the code that turns a ChangeKind into text
+// (and back) for us. `rename_all` makes the text "created", not "Created",
+// which is what ends up in snapshots.jsonl.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum ChangeKind {
     Created,
     Modified,
@@ -40,6 +46,10 @@ pub struct Snapshot {
     // Option makes "might be missing" explicit. None means the file was deleted.
     pub contents: Option<String>,
     pub time: DateTime<Local>,
+    // True if this change was found when a saved session was reopened: the
+    // file was edited while Rewind was closed. `time` is then when we
+    // noticed it, not when it happened.
+    pub offline: bool,
 }
 
 // What session mode compares against.
@@ -149,6 +159,36 @@ impl History {
     // so the snapshots up to and including id N are the slice `[..N]`.
     // `.min(len)` keeps the slice end inside the Vec: slicing past the end
     // would panic, and `usize` can't go below 0 either, so we clamp instead.
+    // Rebuild a History from what was saved on disk (see store.rs). The
+    // snapshots are replayed in order to work out the latest contents.
+    pub fn from_saved(
+        start: HashMap<PathBuf, String>,
+        baseline: HashMap<PathBuf, String>,
+        source: BaselineSource,
+        snapshots: Vec<Snapshot>,
+    ) -> Self {
+        let mut history = History::new();
+        history.latest = start.clone();
+        history.start = start;
+        // `finish_baseline` copies `start` for the start baseline and works
+        // out the launch changes for git, so it needs `baseline` filled in first.
+        history.baseline = baseline;
+        history.finish_baseline(source);
+        for snap in &snapshots {
+            match &snap.contents {
+                Some(text) => history.latest.insert(snap.path.clone(), text.clone()),
+                None => history.latest.remove(&snap.path),
+            };
+        }
+        history.snapshots = snapshots;
+        history
+    }
+
+    // Every file as it is now (as of the newest snapshot), for saving.
+    pub fn latest_files(&self) -> impl Iterator<Item = (&PathBuf, &String)> {
+        self.latest.iter()
+    }
+
     fn upto(&self, upto_id: usize) -> &[Snapshot] {
         &self.snapshots[..upto_id.min(self.snapshots.len())]
     }
@@ -227,6 +267,20 @@ impl History {
     // `contents` is `Some(text)` if the file exists now, `None` if it is gone.
     // Returns `Some(&Snapshot)` if something really changed, else `None`.
     pub fn record(&mut self, path: &Path, contents: Option<String>) -> Option<&Snapshot> {
+        self.record_as(path, contents, false)
+    }
+
+    // Like `record`, for a change found while Rewind was closed.
+    pub fn record_offline(&mut self, path: &Path, contents: Option<String>) -> Option<&Snapshot> {
+        self.record_as(path, contents, true)
+    }
+
+    fn record_as(
+        &mut self,
+        path: &Path,
+        contents: Option<String>,
+        offline: bool,
+    ) -> Option<&Snapshot> {
         let kind = match (&contents, self.latest.get(path)) {
             // File exists and matches what we already have: no change.
             (Some(new), Some(old)) if new == old => return None,
@@ -254,6 +308,7 @@ impl History {
             kind,
             contents, // moved into the snapshot; we're done with it here
             time: Local::now(),
+            offline,
         });
         // `last()` gives `Option<&Snapshot>` - a borrow of the one we just pushed.
         self.snapshots.last()

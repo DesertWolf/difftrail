@@ -123,6 +123,51 @@ impl Git {
         Ok(String::from_utf8_lossy(&bytes).trim().to_string())
     }
 
+    // Make git ignore `name` (a folder inside `dir`) WITHOUT touching the
+    // project's .gitignore, which belongs to the user. The place for private
+    // ignores is `.git/info/exclude`: it works like .gitignore but is never
+    // committed. Returns Ok(true) if we added the line, Ok(false) if it was
+    // already there or `dir` is not in a repository (nothing to do).
+    pub fn exclude_locally(&self, dir: &Path, name: &str) -> Result<bool, GitError> {
+        // `--show-prefix` is the path from the repository root down to `dir`
+        // ("" at the top, "sub/dir/" below it), so the pattern can be exact.
+        let prefix = match self.run_text(dir, &["rev-parse", "--show-prefix"]) {
+            Ok(text) => text,
+            Err(GitError::NotARepo | GitError::NotInstalled) => return Ok(false),
+            Err(GitError::Failed(text)) if text.contains("not a git repository") => {
+                return Ok(false);
+            }
+            Err(e) => return Err(e),
+        };
+        // Ask git where the file is (it may be a worktree or submodule).
+        let file = self.run_text(dir, &["rev-parse", "--git-path", "info/exclude"])?;
+        let file = PathBuf::from(file);
+        let file = if file.is_absolute() {
+            file
+        } else {
+            dir.join(file)
+        };
+        // A leading `/` anchors the pattern to the repository root; the
+        // trailing `/` means "folders only".
+        let line = format!("/{prefix}{name}/");
+        let existing = std::fs::read_to_string(&file).unwrap_or_default();
+        if existing.lines().any(|l| l.trim() == line) {
+            return Ok(false);
+        }
+        if let Some(folder) = file.parent() {
+            std::fs::create_dir_all(folder)?;
+        }
+        // Appending: keep what is there, and make sure we start on a new line.
+        let mut text = existing;
+        if !text.is_empty() && !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text.push_str(&line);
+        text.push('\n');
+        std::fs::write(&file, text)?;
+        Ok(true)
+    }
+
     // Is `dir` inside a repository with at least one commit?
     pub fn discover(&self, dir: &Path) -> Result<Repo, GitError> {
         let toplevel = match self.run_text(dir, &["rev-parse", "--show-toplevel"]) {
@@ -722,5 +767,88 @@ pub mod tests {
         assert!(GitError::NotInstalled.to_string().contains("not found"));
         assert!(GitError::NoCommits.to_string().contains("no commits"));
         assert!(GitError::Failed("boom".into()).to_string().contains("boom"));
+    }
+
+    // ---- keeping .rewind/ out of git ----
+
+    fn exclude_file(repo: &Path) -> String {
+        fs::read_to_string(repo.join(".git/info/exclude")).unwrap_or_default()
+    }
+
+    #[test]
+    fn exclude_locally_adds_the_folder_once_and_never_touches_gitignore() {
+        need_git!();
+        let repo = repo_with_files("exclude-once", &[("a.txt", "x\n")]);
+        fs::write(repo.join(".gitignore"), "target/\n").unwrap();
+        let git = Git::system();
+        assert!(git.exclude_locally(&repo, ".rewind").unwrap());
+        assert!(!git.exclude_locally(&repo, ".rewind").unwrap()); // already there
+        assert_eq!(exclude_file(&repo).matches("/.rewind/").count(), 1);
+        assert_eq!(
+            fs::read_to_string(repo.join(".gitignore")).unwrap(),
+            "target/\n"
+        );
+
+        // The point of it all: git no longer sees the folder.
+        fs::create_dir_all(repo.join(".rewind/sessions")).unwrap();
+        fs::write(repo.join(".rewind/sessions/x.json"), "{}").unwrap();
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(["status", "--porcelain"])
+            .output()
+            .unwrap();
+        let status = String::from_utf8_lossy(&out.stdout);
+        assert!(!status.contains(".rewind"), "{status}");
+    }
+
+    #[test]
+    fn exclude_locally_keeps_existing_lines_even_without_a_final_newline() {
+        need_git!();
+        let repo = repo_with_files("exclude-keep", &[("a.txt", "x\n")]);
+        fs::create_dir_all(repo.join(".git/info")).unwrap();
+        fs::write(repo.join(".git/info/exclude"), "# mine\nscratch.txt").unwrap();
+        assert!(Git::system().exclude_locally(&repo, ".rewind").unwrap());
+        assert_eq!(exclude_file(&repo), "# mine\nscratch.txt\n/.rewind/\n");
+    }
+
+    #[test]
+    fn exclude_locally_anchors_the_pattern_for_a_watched_subfolder() {
+        need_git!();
+        let repo = repo_with_files("exclude-sub", &[("web/app/a.txt", "x\n")]);
+        let sub = repo.join("web/app");
+        assert!(Git::system().exclude_locally(&sub, ".rewind").unwrap());
+        assert_eq!(
+            exclude_file(&repo).trim_end().lines().last(),
+            Some("/web/app/.rewind/")
+        );
+        // Only that folder is hidden, not a .rewind elsewhere in the repo.
+        fs::create_dir_all(repo.join(".rewind")).unwrap();
+        fs::write(repo.join(".rewind/x"), "1").unwrap();
+        fs::create_dir_all(sub.join(".rewind")).unwrap();
+        fs::write(sub.join(".rewind/x"), "1").unwrap();
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(["status", "--porcelain", "-uall"])
+            .output()
+            .unwrap();
+        let status = String::from_utf8_lossy(&out.stdout);
+        assert!(status.contains("?? .rewind/x"), "{status}");
+        assert!(!status.contains("web/app/.rewind"), "{status}");
+    }
+
+    #[test]
+    fn exclude_locally_is_a_quiet_no_op_without_a_repo_or_without_git() {
+        need_git!();
+        let plain = temp("exclude-plain");
+        let git = Git::system().with_env(
+            "GIT_CEILING_DIRECTORIES",
+            plain.parent().unwrap().to_str().unwrap(),
+        );
+        assert!(!git.exclude_locally(&plain, ".rewind").unwrap());
+        assert!(!plain.join(".git").exists());
+        let missing = Git::with_program("rewind-no-such-git");
+        assert!(!missing.exclude_locally(&plain, ".rewind").unwrap());
     }
 }

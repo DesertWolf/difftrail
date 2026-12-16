@@ -3,6 +3,12 @@
 // `--turn-gap <seconds>` sets how long a pause starts a new turn (default 3).
 // `--baseline auto|git|start` picks what session mode compares against.
 //
+// History is saved in `.rewind/` inside the watched folder, and the newest
+// saved session is resumed at startup:
+//   --new               start a fresh session instead of resuming
+//   --no-save           keep everything in memory, write nothing
+//   --max-history-mb N  delete the oldest sessions above N megabytes (200)
+//
 // Threads: a worker thread (watcher.rs) watches and reads files and sends
 // messages; this main thread owns all the state (History) and the screen.
 //
@@ -21,13 +27,16 @@ mod debuglog;
 mod diff;
 mod git;
 mod logmode;
+mod plural;
 mod rules;
 mod snapshot;
+mod store;
 mod timeline;
 mod turns;
 mod ui;
 mod watcher;
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -38,7 +47,8 @@ use std::time::{Duration, Instant};
 use app::App;
 use ratatui::DefaultTerminal;
 use ratatui::crossterm::event::{self, Event, KeyEventKind};
-use watcher::WatchMsg;
+use store::Saver;
+use watcher::{Startup, WatchMsg};
 
 // How long we wait for the worker thread to finish at shutdown.
 const JOIN_TIMEOUT: Duration = Duration::from_secs(1);
@@ -51,7 +61,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut log_mode = false;
     let mut show_diff = true;
     let mut debug_log: Option<String> = None;
-    let mut turn_gap = turns::DEFAULT_GAP;
+    let mut turn_gap: Option<Duration> = None;
+    let mut new_session = false;
+    let mut no_save = false;
+    let mut max_history_mb: u64 = 200;
     let mut baseline_mode = git::BaselineMode::Auto;
     let mut path_arg: Option<String> = None;
     let mut args = std::env::args().skip(1);
@@ -65,14 +78,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     format!("--baseline: '{text}' is not one of auto, git, start")
                 })?;
             }
+            "--new" => new_session = true,
+            "--no-save" => no_save = true,
+            "--max-history-mb" => {
+                let text = args.next().ok_or("--max-history-mb needs a number")?;
+                max_history_mb = text.parse().map_err(|_| {
+                    format!("--max-history-mb: '{text}' is not a whole number of megabytes")
+                })?;
+            }
             "--turn-gap" => {
                 let text = args.next().ok_or("--turn-gap needs a number of seconds")?;
                 let seconds: f64 = text
                     .parse()
                     .map_err(|_| format!("--turn-gap: '{text}' is not a number of seconds"))?;
                 // `try_from_secs_f64` rejects negative, NaN and absurdly big values.
-                turn_gap = Duration::try_from_secs_f64(seconds)
-                    .map_err(|_| format!("--turn-gap: '{text}' is not a valid duration"))?;
+                turn_gap = Some(
+                    Duration::try_from_secs_f64(seconds)
+                        .map_err(|_| format!("--turn-gap: '{text}' is not a valid duration"))?,
+                );
             }
             // `args.next()` takes the word after the flag.
             "--debug-log" => debug_log = Some(args.next().ok_or("--debug-log needs a file name")?),
@@ -97,31 +120,104 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Decide the baseline before starting anything, so a wrong `--baseline git`
     // is reported straight away (the string error becomes the message).
     let baseline = git::resolve(&git::Git::system(), baseline_mode, &root)?;
-    let (rx, worker) = watcher::spawn(root.clone(), Arc::clone(&stop), baseline)?;
+
+    // Saving: resume the newest saved session, or start a new one.
+    let opened = store::open(
+        &root,
+        &git::Git::system(),
+        &store::Options {
+            no_save,
+            new_session,
+            // `saturating_mul` can't overflow: a huge number just means "no limit".
+            max_bytes: max_history_mb.saturating_mul(1_000_000),
+            baseline_mode,
+            turn_gap,
+        },
+        &baseline,
+    );
+    let store::Opened {
+        saver,
+        history,
+        turn_gap,
+        notes,
+    } = opened;
+    let saved_info = saver.as_ref().map(Saver::info);
+
+    // A resumed session already has its files; the worker only has to find
+    // what changed while we were away. A fresh one reads the baseline.
+    let (startup, mut app) = match history {
+        Some(history) => {
+            let known: HashMap<PathBuf, String> = history
+                .latest_files()
+                .map(|(path, text)| (path.clone(), store::hash_text(text)))
+                .collect();
+            (Startup::Resume { known }, App::new(root.clone(), history))
+        }
+        None => (Startup::Fresh(baseline), App::loading(root.clone())),
+    };
+    let resumed_history = matches!(startup, Startup::Resume { .. });
+    let (rx, worker) = watcher::spawn(root.clone(), Arc::clone(&stop), startup)?;
 
     if log_mode {
-        let result = logmode::run_log(&root, &rx, &stop, show_diff);
+        let history = if resumed_history {
+            std::mem::replace(&mut app.history, snapshot::History::new())
+        } else {
+            snapshot::History::new()
+        };
+        let result = logmode::run_log(
+            &root,
+            &rx,
+            &stop,
+            show_diff,
+            history,
+            saver.as_ref(),
+            &notes,
+        );
         shutdown(&stop, worker);
+        if let Some(saver) = saver {
+            saver.finish();
+        }
         result
     } else {
+        app = app
+            .with_turn_gap(turn_gap)
+            .with_saved(saved_info)
+            .with_notes(&notes);
         // `ratatui::init()` switches to the ALTERNATE screen (a separate
         // screen with no scrollback, like vim uses) and raw mode, and
         // installs a panic hook that puts the terminal back.
         let mut terminal = ratatui::init();
         guard_panic_hook();
-        let result = run_tui(
-            &mut terminal,
-            App::loading(root).with_turn_gap(turn_gap),
-            &rx,
-        );
+        let result = run_tui(&mut terminal, &mut app, &rx, saver.as_ref());
         // Every way out of `run_tui` (Ok or Err) lands here: tell the worker
         // to stop, give the terminal back right away, then wait (briefly) for
         // the worker. A panic on this thread is restored by ratatui's hook.
         stop.store(true, Ordering::Relaxed);
         ratatui::restore();
         shutdown(&stop, worker);
+        // Changes that arrived in the last moments still belong in the history.
+        while let Ok(msg) = rx.try_recv() {
+            apply_and_save(&mut app, saver.as_ref(), msg);
+        }
+        if let Some(saver) = saver {
+            saver.finish(); // let the writer thread empty its queue
+        }
         result
     }
+}
+
+// Give a message to the app, saving what it produces. The saver sees start
+// and baseline files first, and the snapshots the app recorded afterwards.
+fn apply_and_save(app: &mut App, saver: Option<&Saver>, msg: WatchMsg) -> bool {
+    if let Some(saver) = saver {
+        saver.observe(&msg);
+    }
+    let before = app.history.snapshots.len();
+    let dirty = app.apply(msg);
+    if let Some(saver) = saver {
+        saver.save_new(&app.history.snapshots[before..]);
+    }
+    dirty
 }
 
 // ratatui's panic hook restores the terminal when ANY thread panics. That is
@@ -161,15 +257,16 @@ fn shutdown(stop: &AtomicBool, worker: JoinHandle<()>) {
 // changed (the `dirty` flag), so an idle Rewind uses almost no CPU.
 fn run_tui(
     terminal: &mut DefaultTerminal,
-    mut app: App,
+    app: &mut App,
     rx: &Receiver<WatchMsg>,
+    saver: Option<&Saver>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let mut dirty = true; // draw the first frame
 
     while !app.should_quit {
         if dirty {
             // `&app` is a shared borrow: draw can read but not change it.
-            terminal.draw(|frame| ui::draw(frame, &app))?;
+            terminal.draw(|frame| ui::draw(frame, app))?;
             dirty = false;
         }
 
@@ -199,9 +296,14 @@ fn run_tui(
         // and Err once the channel is empty, which ends the `while let`.
         while let Ok(msg) = rx.try_recv() {
             debuglog::write(msg.describe());
-            if app.apply(msg) {
+            if apply_and_save(app, saver, msg) {
                 dirty = true;
             }
+        }
+        // The writer thread reports a failure (disk full...) at most once.
+        if let Some(problem) = saver.and_then(Saver::take_error) {
+            app.apply(WatchMsg::Error(problem));
+            dirty = true;
         }
 
         // Lets a status-bar notice expire after a few seconds.
