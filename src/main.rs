@@ -1,93 +1,46 @@
 // Rewind: watch a folder, record real changes as snapshots, show diffs.
 // Default is a full-screen terminal UI (ratatui); `--log` prints to stdout.
 //
+// Threads: a worker thread (watcher.rs) watches and reads files and sends
+// messages; this main thread owns all the state (History) and the screen.
+//
 // Crates are Rust libraries listed in Cargo.toml. We use:
 //   - notify: tells us when files change
-//   - ctrlc:  lets us react to Ctrl+C (default behaviour just kills the process)
+//   - ctrlc:  lets us react to Ctrl+C in --log mode
 //   - chrono: local time (std only knows UTC)
 //   - similar: computes diffs; ratatui: draws the terminal UI
 
-// `mod snapshot;` tells Rust "there is a module in src/snapshot.rs". Then
-// `use` brings its public items into scope so we can name them directly. Same for `mod diff;`.
 mod app;
 mod diff;
 mod snapshot;
 mod timeline;
 mod ui;
+mod watcher;
 
-use std::collections::{BTreeSet, HashSet};
-use std::fs;
-use std::io;
-use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, RecvTimeoutError};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use app::App;
 use diff::{LineKind, diff_text, hunk_header};
-use notify::{RecursiveMode, Watcher};
 use ratatui::DefaultTerminal;
 use ratatui::crossterm::event::{self, Event, KeyEventKind};
 use snapshot::History;
+use watcher::WatchMsg;
 
-// Folders we never report. A `const` is a value fixed at compile time;
-// `&[&str]` means "a borrowed list of string slices".
-const IGNORED: &[&str] = &[".git", "target", "node_modules"];
-const MAX_FILE_SIZE: u64 = 1024 * 1024; // 1 MB
-// Plain ANSI escape codes: terminals treat these byte sequences as colors.
+// Plain ANSI escape codes for --log mode: terminals treat these as colors.
 const GREEN: &str = "\x1b[32m";
 const RED: &str = "\x1b[31m";
 const CYAN: &str = "\x1b[36m";
 const DIM: &str = "\x1b[2m";
 const RESET: &str = "\x1b[0m";
 const MAX_DIFF_LINES: usize = 40;
-const QUIET_PERIOD: Duration = Duration::from_millis(150);
 
-// What happened when we tried to read a file right now.
-enum ReadResult {
-    Text(String), // a normal text file
-    Missing,      // the file doesn't exist (any more)
-    Skip,         // a directory: nothing to do
-    TooBigOrBinary,
-}
-
-// Collects changed paths until things have been quiet for QUIET_PERIOD.
-// A set holds each path once, so a file touched 10 times is handled once.
-// BTreeSet keeps the paths sorted, so output order is stable.
-struct Debounce {
-    pending: BTreeSet<PathBuf>,
-    last_event: Instant,
-}
-
-impl Debounce {
-    fn new() -> Self {
-        Debounce {
-            pending: BTreeSet::new(),
-            last_event: Instant::now(),
-        }
-    }
-
-    // Note the (non-ignored) paths of one notify event, relative to `root`.
-    fn add(&mut self, event: &notify::Event, root: &Path) {
-        for path in &event.paths {
-            if let Ok(rel) = path.strip_prefix(root)
-                && !is_ignored(rel)
-            {
-                self.pending.insert(rel.to_path_buf());
-                self.last_event = Instant::now();
-            }
-        }
-    }
-
-    // Is there a batch whose quiet period has passed?
-    fn ready(&self) -> bool {
-        !self.pending.is_empty() && self.last_event.elapsed() >= QUIET_PERIOD
-    }
-
-    // Hand over the batch and leave the set empty.
-    fn take(&mut self) -> BTreeSet<PathBuf> {
-        std::mem::take(&mut self.pending)
-    }
-}
+// How long we wait for the worker thread to finish at shutdown.
+const JOIN_TIMEOUT: Duration = Duration::from_secs(1);
 
 // `Result<T, E>` is Rust's way of saying "this might fail". `Box<dyn Error>`
 // means "any kind of error", which keeps this beginner-friendly.
@@ -112,182 +65,140 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // otherwise give me the success value".
     let root = root.canonicalize()?;
 
-    let mut history = History::new();
-    // Paths we've already warned about, so each warning prints once.
-    let mut warned: HashSet<PathBuf> = HashSet::new();
-
-    baseline(&root, &root, &mut history, &mut warned)?;
-    println!("Baseline: {} files", history.tracked_files());
-
-    // A channel is a pipe between threads. notify sends events into `tx`
-    // from its own thread; our loop reads them from `rx`.
-    let (tx, rx) = mpsc::channel();
-    let mut watcher = notify::recommended_watcher(tx)?;
-    watcher.watch(&root, RecursiveMode::Recursive)?;
+    // The stop flag is shared with the worker: setting it asks the thread to
+    // finish. `Arc::clone` makes a second owner of the same flag (it does not
+    // copy the bool).
+    let stop = Arc::new(AtomicBool::new(false));
+    let (rx, worker) = watcher::spawn(root.clone(), Arc::clone(&stop));
 
     if log_mode {
-        run_log(&root, history, warned, &rx, show_diff)
+        let result = run_log(&root, &rx, &stop, show_diff);
+        shutdown(&stop, worker);
+        result
     } else {
         // `ratatui::init()` switches the terminal to full-screen "raw" mode and
         // installs a panic hook that puts it back, so even a crash leaves your
-        // shell usable. We call `restore()` ourselves when the UI loop ends,
-        // whether it succeeded or failed, and only then look at the result.
+        // shell usable.
         let mut terminal = ratatui::init();
-        let result = run_tui(
-            &mut terminal,
-            App::new(root.clone(), history),
-            warned,
-            &root,
-            &rx,
-        );
+        let result = run_tui(&mut terminal, App::loading(root), &rx);
+        // Order matters: tell the worker to stop, give the terminal back to
+        // the user right away, then wait (briefly) for the worker.
+        stop.store(true, Ordering::Relaxed);
         ratatui::restore();
+        shutdown(&stop, worker);
         result
     }
 }
 
-type WatchResult = notify::Result<notify::Event>;
+// Ask the worker to stop and wait for it, but never longer than JOIN_TIMEOUT.
+// `join()` itself can't time out, so we poll `is_finished()` instead.
+fn shutdown(stop: &AtomicBool, worker: JoinHandle<()>) {
+    stop.store(true, Ordering::Relaxed);
+    let deadline = Instant::now() + JOIN_TIMEOUT;
+    while !worker.is_finished() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    if worker.is_finished() {
+        let _ = worker.join(); // returns at once; it only reports a panic
+    }
+    // Otherwise we just drop the handle: the thread is detached and the
+    // process exit ends it. Better than hanging if notify is slow to stop.
+}
 
-// The full-screen UI. Each pass of the loop: redraw, wait up to 50ms for a
-// key, drain file events, process a batch if one is ready. (Immediate mode:
-// every pass rebuilds the whole screen from `app`.)
+// The full-screen UI. Each pass of the loop: wait up to 50ms for a key,
+// drain every message the worker has sent, and redraw only if something
+// changed (the `dirty` flag), so an idle Rewind uses almost no CPU.
 fn run_tui(
     terminal: &mut DefaultTerminal,
     mut app: App,
-    mut warned: HashSet<PathBuf>,
-    root: &Path,
-    rx: &mpsc::Receiver<WatchResult>,
+    rx: &Receiver<WatchMsg>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let mut debounce = Debounce::new();
+    let mut dirty = true; // draw the first frame
 
     while !app.should_quit {
-        // `&app` is a shared borrow: draw can read but not change it.
-        terminal.draw(|frame| ui::draw(frame, &app))?;
-
-        if event::poll(Duration::from_millis(50))?
-            && let Event::Key(key) = event::read()?
-            && key.kind == KeyEventKind::Press
-        {
-            app.handle_key(key); // `&mut self`: this is where state changes
+        if dirty {
+            // `&app` is a shared borrow: draw can read but not change it.
+            terminal.draw(|frame| ui::draw(frame, &app))?;
+            dirty = false;
         }
 
-        // `try_recv` never waits: Ok while events are queued, Err when empty.
-        while let Ok(result) = rx.try_recv() {
-            if let Ok(event) = result {
-                debounce.add(&event, root);
+        // `poll` sleeps until a key arrives or 50ms pass, so this loop wakes
+        // 20 times a second at most while idle.
+        if event::poll(Duration::from_millis(50))? {
+            match event::read()? {
+                Event::Key(key) if key.kind == KeyEventKind::Press => {
+                    app.handle_key(key); // `&mut self`: state changes here
+                    dirty = true;
+                }
+                Event::Resize(..) => dirty = true,
+                _ => {}
             }
         }
 
-        if debounce.ready() {
-            // New snapshots don't move the playhead, so the screen stays put.
-            process_batch(root, debounce.take(), &mut app.history, &mut warned);
+        // `try_recv` never waits: it gives Ok(msg) while messages are queued
+        // and Err once the channel is empty, which ends the `while let`.
+        while let Ok(msg) = rx.try_recv() {
+            if app.apply(msg) {
+                dirty = true;
+            }
+        }
+
+        // Lets a status-bar error expire after a few seconds.
+        if app.tick() {
+            dirty = true;
         }
     }
     Ok(())
 }
 
-// The old stdout mode, kept for debugging.
+// The old stdout mode, kept for debugging. It uses the same worker thread,
+// so files are read in exactly one place.
 fn run_log(
-    root: &Path,
-    mut history: History,
-    mut warned: HashSet<PathBuf>,
-    rx: &mpsc::Receiver<WatchResult>,
+    root: &std::path::Path,
+    rx: &Receiver<WatchMsg>,
+    stop: &Arc<AtomicBool>,
     show_diff: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let (stop_tx, stop_rx) = mpsc::channel::<()>();
-    ctrlc::set_handler(move || {
-        let _ = stop_tx.send(());
-    })?;
+    // Ctrl+C just sets the same stop flag the worker uses. The closure gets
+    // its own Arc (`move` transfers ownership of that clone into it).
+    let stop_for_handler = Arc::clone(stop);
+    ctrlc::set_handler(move || stop_for_handler.store(true, Ordering::Relaxed))?;
     println!("Watching {} (Ctrl+C to stop)", root.display());
 
-    let mut debounce = Debounce::new();
-    loop {
-        if stop_rx.try_recv().is_ok() {
-            log_batch(root, debounce.take(), &mut history, &mut warned, show_diff);
-            println!(
-                "Recorded {} snapshots across {} files",
-                history.snapshots.len(),
-                history.files_with_snapshots()
-            );
-            println!("Stopping.");
-            return Ok(());
+    let mut history = History::new();
+    while !stop.load(Ordering::Relaxed) {
+        match rx.recv_timeout(Duration::from_millis(100)) {
+            Ok(msg) => log_msg(msg, &mut history, show_diff),
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => break,
         }
+    }
+    while let Ok(msg) = rx.try_recv() {
+        log_msg(msg, &mut history, show_diff);
+    }
+    println!(
+        "Recorded {} snapshots across {} files",
+        history.snapshots.len(),
+        history.files_with_snapshots()
+    );
+    println!("Stopping.");
+    Ok(())
+}
 
-        // While nothing is pending, wake every 200ms (to check Ctrl+C).
-        // Once something is pending, wait for 150ms of quiet.
-        let wait = if debounce.pending.is_empty() {
-            Duration::from_millis(200)
-        } else {
-            QUIET_PERIOD
-        };
-
-        // `match` on an enum: Rust makes us handle every case.
-        match rx.recv_timeout(wait) {
-            Ok(Ok(event)) => debounce.add(&event, root),
-            Ok(Err(e)) => eprintln!("watch error: {e}"),
-            Err(RecvTimeoutError::Timeout) => {
-                log_batch(root, debounce.take(), &mut history, &mut warned, show_diff);
+fn log_msg(msg: WatchMsg, history: &mut History, show_diff: bool) {
+    // `match` on an enum: Rust makes us handle every variant.
+    match msg {
+        WatchMsg::BaselineFile(path, text) => history.set_baseline(path, text),
+        WatchMsg::BaselineDone(n) => println!("Baseline: {n} files"),
+        WatchMsg::Changed(path, contents) => {
+            if let Some(snap) = history.record(&path, contents) {
+                let id = snap.id;
+                print_snapshot(history, id, show_diff);
             }
-            Err(RecvTimeoutError::Disconnected) => return Ok(()),
         }
+        WatchMsg::Skipped(path) => println!("skipped binary/large: {}", path.display()),
+        WatchMsg::Error(e) => eprintln!("watch error: {e}"),
     }
-}
-
-// Process a batch and print each new snapshot (log mode only).
-fn log_batch(
-    root: &Path,
-    batch: BTreeSet<PathBuf>,
-    history: &mut History,
-    warned: &mut HashSet<PathBuf>,
-    show_diff: bool,
-) {
-    let outcome = process_batch(root, batch, history, warned);
-    for rel in &outcome.skipped {
-        println!("skipped binary/large: {}", rel.display());
-    }
-    for id in outcome.new_ids {
-        print_snapshot(history, id, show_diff);
-    }
-}
-
-// What a batch produced.
-struct Outcome {
-    new_ids: Vec<usize>,   // ids of the snapshots recorded
-    skipped: Vec<PathBuf>, // newly-seen binary/large files
-}
-
-// Handle one batch: read each path as it is NOW and let History decide
-// whether anything really changed. We ignore what kind of event it was.
-// This function never prints, because the TUI owns the screen.
-fn process_batch(
-    root: &Path,
-    batch: BTreeSet<PathBuf>,
-    history: &mut History,
-    warned: &mut HashSet<PathBuf>,
-) -> Outcome {
-    let mut outcome = Outcome {
-        new_ids: Vec::new(),
-        skipped: Vec::new(),
-    };
-    for rel in batch {
-        let contents = match read_file(&root.join(&rel)) {
-            Ok(ReadResult::Text(text)) => Some(text), // `text` is moved into the Option
-            Ok(ReadResult::Missing) => None,
-            Ok(ReadResult::Skip) => continue,
-            Ok(ReadResult::TooBigOrBinary) => {
-                if warned.insert(rel.clone()) {
-                    outcome.skipped.push(rel);
-                }
-                continue;
-            }
-            // Unreadable (permissions, ...): skip it quietly.
-            Err(_) => continue,
-        };
-        // `record` returns Some(&Snapshot) only if something really changed.
-        if let Some(snap) = history.record(&rel, contents) {
-            outcome.new_ids.push(snap.id);
-        }
-    }
-    outcome
 }
 
 fn print_snapshot(history: &History, id: usize, show_diff: bool) {
@@ -337,72 +248,3 @@ fn print_diff(d: &diff::FileDiff) {
         println!("{DIM}… {} more lines{RESET}", total - printed);
     }
 }
-
-fn warn_skipped(rel: &Path, warned: &mut HashSet<PathBuf>) {
-    // `insert` returns true only the first time we add a path.
-    if warned.insert(rel.to_path_buf()) {
-        println!("skipped binary/large: {}", rel.display());
-    }
-}
-
-// Read a file, telling "missing" apart from real errors.
-fn read_file(path: &Path) -> io::Result<ReadResult> {
-    let meta = match fs::metadata(path) {
-        Ok(m) => m,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(ReadResult::Missing),
-        Err(e) => return Err(e),
-    };
-    if meta.is_dir() {
-        return Ok(ReadResult::Skip);
-    }
-    if meta.len() > MAX_FILE_SIZE {
-        return Ok(ReadResult::TooBigOrBinary);
-    }
-    match fs::read(path) {
-        // `from_utf8` fails if the bytes aren't valid text.
-        Ok(bytes) => Ok(match String::from_utf8(bytes) {
-            Ok(text) => ReadResult::Text(text),
-            Err(_) => ReadResult::TooBigOrBinary,
-        }),
-        // The file vanished between metadata() and read().
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(ReadResult::Missing),
-        Err(e) => Err(e),
-    }
-}
-
-// Walk `dir` (recursively, by calling itself) and load every text file into
-// the history as a baseline, without making snapshots.
-fn baseline(
-    root: &Path,
-    dir: &Path,
-    history: &mut History,
-    warned: &mut HashSet<PathBuf>,
-) -> io::Result<()> {
-    for entry in fs::read_dir(dir)? {
-        let path = entry?.path();
-        let rel = path.strip_prefix(root).unwrap_or(&path);
-        if is_ignored(rel) {
-            continue;
-        }
-        // Don't follow symlinks, so we can't loop forever.
-        let file_type = fs::symlink_metadata(&path)?.file_type();
-        if file_type.is_dir() {
-            baseline(root, &path, history, warned)?;
-        } else if file_type.is_file() {
-            match read_file(&path)? {
-                ReadResult::Text(text) => history.set_baseline(rel.to_path_buf(), text),
-                ReadResult::TooBigOrBinary => warn_skipped(rel, warned),
-                ReadResult::Missing | ReadResult::Skip => {}
-            }
-        }
-    }
-    Ok(())
-}
-
-// True if any folder/file name in the path is in the ignore list.
-fn is_ignored(rel: &Path) -> bool {
-    rel.components()
-        .any(|c| IGNORED.iter().any(|name| c.as_os_str() == *name))
-}
-
-// just making some changes to test the snapshot functionality

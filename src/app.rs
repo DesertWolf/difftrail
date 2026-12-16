@@ -2,14 +2,18 @@
 // reads it; key presses and new snapshots are the only things that change it.
 
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use crate::diff::{FileDiff, diff_text};
 use crate::snapshot::{ChangeKind, History, Snapshot};
+use crate::watcher::WatchMsg;
 
 // How far Shift+arrow / H / L jump along the timeline.
 const JUMP: usize = 10;
+// How long an error stays in the status bar.
+const ERROR_TTL: Duration = Duration::from_secs(5);
 
 pub struct App {
     pub history: History,
@@ -22,6 +26,13 @@ pub struct App {
     pub scroll: u16,     // how many diff lines are scrolled off the top
     pub should_quit: bool,
     pub root: PathBuf,
+    // Live mode: the playhead follows every new snapshot.
+    pub live: bool,
+    // Baseline loading progress, for the empty diff pane.
+    pub baseline_done: bool,
+    pub baseline_files: usize,
+    // The latest error and when it appeared (shown in red for ERROR_TTL).
+    pub error: Option<(String, Instant)>,
 }
 
 // One row of the file list.
@@ -50,7 +61,72 @@ impl App {
             scroll: 0,
             should_quit: false,
             root,
+            live: true,
+            baseline_done: true,
+            baseline_files: 0,
+            error: None,
         }
+    }
+
+    // An App for a fresh run: empty history, baseline still loading.
+    pub fn loading(root: PathBuf) -> Self {
+        let mut app = App::new(root, History::new());
+        app.baseline_done = false;
+        app
+    }
+
+    // Apply one message from the worker thread. Returns true if the screen
+    // needs redrawing. Only the main thread calls this, so History never
+    // needs a lock.
+    pub fn apply(&mut self, msg: WatchMsg) -> bool {
+        match msg {
+            WatchMsg::BaselineFile(path, text) => {
+                self.history.set_baseline(path, text);
+                self.baseline_files += 1;
+                true
+            }
+            WatchMsg::BaselineDone(n) => {
+                self.baseline_done = true;
+                self.baseline_files = n;
+                true
+            }
+            WatchMsg::Changed(path, contents) => {
+                // `record` returns None when nothing really changed.
+                let recorded = self.history.record(&path, contents).is_some();
+                if recorded && self.live {
+                    self.follow_newest();
+                }
+                recorded
+            }
+            WatchMsg::Skipped(_) => false,
+            WatchMsg::Error(text) => {
+                self.error = Some((text, Instant::now()));
+                true
+            }
+        }
+    }
+
+    // Call once per loop pass. Clears an expired error; true if it did.
+    pub fn tick(&mut self) -> bool {
+        match &self.error {
+            Some((_, since)) if since.elapsed() >= ERROR_TTL => {
+                self.error = None;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    // Jump to the newest snapshot and show its file from the top.
+    fn follow_newest(&mut self) {
+        self.playhead = self.history.snapshots.len().saturating_sub(1);
+        self.selected = 0;
+        self.scroll = 0;
+    }
+
+    pub fn go_live(&mut self) {
+        self.live = true;
+        self.follow_newest();
     }
 
     // Snapshot ids start at 1 but the playhead is an index from 0.
@@ -138,9 +214,8 @@ impl App {
             KeyCode::Left => self.playhead_back(1),
             KeyCode::Right => self.playhead_forward(1),
             KeyCode::Char('H') => self.playhead_back(JUMP),
-            KeyCode::Char('L') => self.playhead_forward(JUMP),
-            KeyCode::Home => self.set_playhead(0),
-            KeyCode::End => self.set_playhead(usize::MAX), // clamped to the newest
+            KeyCode::Char('L') | KeyCode::End => self.go_live(),
+            KeyCode::Home => self.playhead_back(usize::MAX), // clamped to the oldest
             KeyCode::Char('j') => self.scroll_down(1),
             KeyCode::Char('k') => self.scroll_up(1),
             KeyCode::PageDown => self.scroll_down(10),
@@ -169,12 +244,22 @@ impl App {
         }
     }
 
+    // Going back in time pauses live mode (if there is any history to go back in).
     pub fn playhead_back(&mut self, n: usize) {
+        if self.history.snapshots.is_empty() {
+            return;
+        }
+        self.live = false;
         self.set_playhead(self.playhead.saturating_sub(n));
     }
 
+    // Reaching the newest snapshot resumes live mode.
     pub fn playhead_forward(&mut self, n: usize) {
         self.set_playhead(self.playhead.saturating_add(n));
+        let newest = self.history.snapshots.len().saturating_sub(1);
+        if !self.history.snapshots.is_empty() && self.playhead == newest {
+            self.live = true;
+        }
     }
 
     // Every playhead move goes through here, so the bounds live in one place.
@@ -316,12 +401,12 @@ mod tests {
         assert_eq!(app.playhead, 0);
         app.handle_key(key(KeyCode::Left));
         assert_eq!(app.playhead, 0);
+        app.handle_key(shift(KeyCode::Right));
+        assert_eq!(app.playhead, 10);
         app.handle_key(key(KeyCode::End));
         assert_eq!(app.playhead, 24);
         app.handle_key(key(KeyCode::Home));
         assert_eq!(app.playhead, 0);
-        app.handle_key(key(KeyCode::Char('L')));
-        assert_eq!(app.playhead, 10);
     }
 
     #[test]
@@ -362,8 +447,132 @@ mod tests {
     fn new_snapshots_do_not_move_the_playhead() {
         let mut app = app_with_files();
         app.set_playhead(1);
-        app.history.record(Path::new("d.txt"), Some("x".into()));
+        app.live = false;
+        app.apply(WatchMsg::Changed("d.txt".into(), Some("x".into())));
         assert_eq!(app.playhead, 1);
         assert_eq!(app.newer_count(), 2);
+    }
+
+    fn change(app: &mut App, name: &str, text: &str) -> bool {
+        app.apply(WatchMsg::Changed(name.into(), Some(text.into())))
+    }
+
+    #[test]
+    fn live_follows_new_snapshots() {
+        let mut app = App::loading(PathBuf::from("/proj"));
+        assert!(app.live);
+        change(&mut app, "a.txt", "1");
+        change(&mut app, "b.txt", "1");
+        change(&mut app, "a.txt", "2");
+        assert_eq!(app.playhead, 2);
+        assert_eq!(app.newer_count(), 0);
+        // It also selects the new file and resets scroll.
+        app.select_next();
+        app.scroll = 3;
+        change(&mut app, "c.txt", "1");
+        assert_eq!((app.playhead, app.selected, app.scroll), (3, 0, 0));
+        assert_eq!(app.current_diff().unwrap().path, PathBuf::from("c.txt"));
+    }
+
+    #[test]
+    fn left_pauses_and_badge_counts_new_snapshots() {
+        let mut app = App::loading(PathBuf::from("/proj"));
+        change(&mut app, "a.txt", "1");
+        change(&mut app, "b.txt", "1");
+        app.handle_key(key(KeyCode::Left));
+        assert!(!app.live);
+        assert_eq!(app.playhead, 0);
+        change(&mut app, "c.txt", "1");
+        change(&mut app, "d.txt", "1");
+        assert_eq!(app.playhead, 0); // didn't follow
+        assert_eq!(app.newer_count(), 3);
+    }
+
+    #[test]
+    fn every_pausing_key_pauses() {
+        for k in [
+            key(KeyCode::Left),
+            shift(KeyCode::Left),
+            key(KeyCode::Char('H')),
+            key(KeyCode::Home),
+        ] {
+            let mut app = app_with_many();
+            app.handle_key(k);
+            assert!(!app.live, "{k:?}");
+        }
+    }
+
+    #[test]
+    fn l_and_end_resume_and_jump_to_newest() {
+        for k in [key(KeyCode::Char('L')), key(KeyCode::End)] {
+            let mut app = app_with_many();
+            app.handle_key(key(KeyCode::Home));
+            app.handle_key(k);
+            assert!(app.live);
+            assert_eq!(app.playhead, 24);
+        }
+    }
+
+    #[test]
+    fn right_onto_newest_resumes_but_not_before() {
+        let mut app = app_with_many();
+        app.handle_key(shift(KeyCode::Left)); // 14, paused
+        app.handle_key(shift(KeyCode::Right)); // 24: the newest
+        assert_eq!(app.playhead, 24);
+        assert!(app.live);
+
+        app.handle_key(key(KeyCode::Home));
+        app.handle_key(key(KeyCode::Right)); // 1: still far away
+        assert!(!app.live);
+    }
+
+    #[test]
+    fn pausing_with_no_history_does_not_get_stuck() {
+        let mut app = App::loading(PathBuf::from("/proj"));
+        app.handle_key(key(KeyCode::Left));
+        assert!(app.live);
+        change(&mut app, "a.txt", "1");
+        change(&mut app, "b.txt", "1");
+        assert_eq!(app.playhead, 1);
+    }
+
+    #[test]
+    fn applying_a_message_sequence() {
+        let mut app = App::loading(PathBuf::from("/proj"));
+        assert!(!app.baseline_done);
+
+        assert!(app.apply(WatchMsg::BaselineFile("a.txt".into(), "one\n".into())));
+        assert!(app.apply(WatchMsg::BaselineFile("b.txt".into(), "two\n".into())));
+        assert_eq!(app.baseline_files, 2);
+        assert!(app.apply(WatchMsg::BaselineDone(2)));
+        assert!(app.baseline_done);
+        assert!(app.history.snapshots.is_empty());
+
+        // Same as the baseline: nothing recorded, no redraw needed.
+        assert!(!change(&mut app, "a.txt", "one\n"));
+        // A real edit is recorded and diffed against the baseline.
+        assert!(change(&mut app, "a.txt", "ONE\n"));
+        let cur = app.current_diff().unwrap();
+        assert_eq!((cur.id, cur.diff.added, cur.diff.removed), (1, 1, 1));
+        // Deleting an unknown file, and Skipped, don't redraw.
+        assert!(!app.apply(WatchMsg::Changed("ghost.txt".into(), None)));
+        assert!(!app.apply(WatchMsg::Skipped("bin.dat".into())));
+        // Deleting a known one does.
+        assert!(app.apply(WatchMsg::Changed("b.txt".into(), None)));
+        assert_eq!(app.history.snapshots.len(), 2);
+        assert_eq!(app.current_diff().unwrap().kind, ChangeKind::Deleted);
+    }
+
+    #[test]
+    fn errors_show_then_expire() {
+        let mut app = App::loading(PathBuf::from("/proj"));
+        assert!(app.apply(WatchMsg::Error("boom".into())));
+        assert!(app.error.is_some());
+        assert!(!app.tick()); // too soon to expire
+        // Pretend it appeared 6 seconds ago.
+        let past = Instant::now().checked_sub(Duration::from_secs(6)).unwrap();
+        app.error = Some(("boom".into(), past));
+        assert!(app.tick());
+        assert!(app.error.is_none());
     }
 }

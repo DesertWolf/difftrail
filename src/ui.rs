@@ -87,13 +87,14 @@ fn draw_timeline(frame: &mut Frame, area: Rect, app: &App) {
     };
     frame.render_widget(Paragraph::new(left), info_row);
     let newer = app.newer_count();
-    if newer > 0 {
-        frame.render_widget(
-            Paragraph::new(Span::styled(format!("{newer} new →"), YELLOW))
-                .alignment(Alignment::Right),
-            info_row,
-        );
-    }
+    let badge = if app.live {
+        Span::styled("▶ LIVE", GREEN)
+    } else if newer > 0 {
+        Span::styled(format!("⏸ PAUSED · {newer} new →"), YELLOW)
+    } else {
+        Span::styled("⏸ PAUSED", YELLOW)
+    };
+    frame.render_widget(Paragraph::new(badge).alignment(Alignment::Right), info_row);
 }
 
 fn draw_file_list(frame: &mut Frame, area: Rect, app: &App, files: &[FileEntry]) {
@@ -147,6 +148,11 @@ fn shorten(text: &str, max: usize) -> String {
 fn draw_diff(frame: &mut Frame, area: Rect, app: &App) {
     let Some(current) = app.current_diff() else {
         // Empty state: a one-line message in the vertical middle.
+        let message = if app.baseline_done {
+            "Waiting for changes…".to_string()
+        } else {
+            format!("Loading baseline… {} files", app.baseline_files)
+        };
         let block = Block::bordered().title(" Diff ");
         let inner = block.inner(area);
         frame.render_widget(block, area);
@@ -157,7 +163,7 @@ fn draw_diff(frame: &mut Frame, area: Rect, app: &App) {
             1.min(inner.height),
         );
         frame.render_widget(
-            Paragraph::new("Waiting for changes…")
+            Paragraph::new(message)
                 .alignment(Alignment::Center)
                 .style(DIM),
             middle,
@@ -208,8 +214,16 @@ fn diff_line(l: &DiffLine) -> Line<'static> {
 }
 
 fn draw_status(frame: &mut Frame, area: Rect, app: &App) {
+    // A recent error replaces the normal status text, in red.
+    if let Some((error, _)) = &app.error {
+        frame.render_widget(
+            Paragraph::new(format!("error: {error}")).style(RED.add_modifier(Modifier::REVERSED)),
+            area,
+        );
+        return;
+    }
     let text = format!(
-        "watching {} · {} snapshots · ↑↓ file  ←→ time  j/k scroll  q quit",
+        "watching {} · {} snapshots · ↑↓ file  ←→ time  L live  j/k scroll  q quit",
         app.root.display(),
         app.history.snapshots.len()
     );
@@ -262,9 +276,36 @@ mod tests {
         assert!(screen.contains("b.txt · snapshot #2 · created"));
         assert!(screen.contains("+hello"));
         assert!(screen.contains("@@ -0,0 +1,2 @@"));
-        assert!(
-            screen.contains("watching /proj · 2 snapshots · ↑↓ file  ←→ time  j/k scroll  q quit")
-        );
+        assert!(screen.contains(
+            "watching /proj · 2 snapshots · ↑↓ file  ←→ time  L live  j/k scroll  q quit"
+        ));
+    }
+
+    #[test]
+    fn renders_live_badge_and_loading_state() {
+        let mut app = App::loading(PathBuf::from("/proj"));
+        app.apply(crate::watcher::WatchMsg::BaselineFile(
+            "a".into(),
+            "x".into(),
+        ));
+        let screen = render(&app, 80, 20);
+        assert!(screen.contains("Loading baseline… 1 files"));
+        app.apply(crate::watcher::WatchMsg::BaselineDone(1));
+        app.apply(crate::watcher::WatchMsg::Changed(
+            "a".into(),
+            Some("y".into()),
+        ));
+        let screen = render(&app, 80, 20);
+        assert!(screen.contains("▶ LIVE"));
+        assert!(!screen.contains("Loading"));
+    }
+
+    #[test]
+    fn renders_error_in_status_bar() {
+        let mut app = App::loading(PathBuf::from("/proj"));
+        app.apply(crate::watcher::WatchMsg::Error("disk on fire".into()));
+        let screen = render(&app, 80, 20);
+        assert!(screen.contains("error: disk on fire"));
     }
 
     #[test]
@@ -297,6 +338,7 @@ mod tests {
         }
         let mut app = App::new(PathBuf::from("/proj"), h);
         app.set_playhead(2); // snapshot #3
+        app.live = false; // we stepped back in time
         app
     }
 
@@ -316,6 +358,6 @@ mod tests {
         // Timeline: ticks (blank gaps before #4 and #6), info line, badge.
         assert!(screen.contains("││┃ ││ │"), "ticks with gaps:\n{screen}");
         assert!(screen.contains("#3/6 · 22:15:21 · src/a.txt"));
-        assert!(screen.contains("3 new →"));
+        assert!(screen.contains("⏸ PAUSED · 3 new →"));
     }
 }

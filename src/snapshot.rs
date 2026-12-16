@@ -133,11 +133,6 @@ impl History {
         }
     }
 
-    // How many files we are currently tracking.
-    pub fn tracked_files(&self) -> usize {
-        self.latest.len()
-    }
-
     // How many distinct files have at least one snapshot.
     pub fn files_with_snapshots(&self) -> usize {
         let mut paths: Vec<&PathBuf> = self.snapshots.iter().map(|s| &s.path).collect();

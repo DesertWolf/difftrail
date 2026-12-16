@@ -1,0 +1,313 @@
+// The worker thread: it watches the folder, walks the baseline, debounces
+// events and reads files. It never touches `History`. It only sends messages
+// to the main thread, which is the one place snapshots get recorded.
+//
+// Why? In Rust every value has exactly one owner. If both threads needed
+// History we'd have to wrap it in `Arc<Mutex<..>>` and lock it everywhere.
+// Instead History lives on the main thread and the worker *sends* it plain
+// data (Strings and paths) through a channel, so no locks are needed.
+
+use std::collections::{BTreeSet, HashSet};
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use notify::{RecursiveMode, Watcher};
+
+// Folders we never report. A `const` is a value fixed at compile time;
+// `&[&str]` means "a borrowed list of string slices".
+const IGNORED: &[&str] = &[".git", "target", "node_modules"];
+const MAX_FILE_SIZE: u64 = 1024 * 1024; // 1 MB
+const QUIET_PERIOD: Duration = Duration::from_millis(150);
+// How often the worker wakes up to check the stop flag.
+const TICK: Duration = Duration::from_millis(50);
+
+// Everything the worker can tell the main thread. Each message *owns* its data
+// (PathBuf, String): sending moves it across the channel, with no copying.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WatchMsg {
+    BaselineFile(PathBuf, String),
+    BaselineDone(usize),
+    // The file as it is now: `None` means it no longer exists.
+    Changed(PathBuf, Option<String>),
+    // A binary or too-large file (sent once per path).
+    Skipped(PathBuf),
+    Error(String),
+}
+
+// Start the worker thread. Returns the receiving end of the channel and a
+// handle we can `join` (wait for) at shutdown.
+//
+// `Arc<AtomicBool>` is the stop flag. A plain bool can't be shared between
+// threads. `Arc` is a reference-counted pointer: cloning it gives a second
+// owner of the same value, and the value lives until the last owner is gone.
+// `AtomicBool` can be read and written by several threads without a lock.
+pub fn spawn(root: PathBuf, stop: Arc<AtomicBool>) -> (Receiver<WatchMsg>, JoinHandle<()>) {
+    // A channel is a one-way pipe: `tx` (Sender) goes to the worker, `rx`
+    // (Receiver) stays with the caller.
+    let (tx, rx) = mpsc::channel();
+    // `move` makes the closure take ownership of `root`, `stop` and `tx`.
+    // That is required: the new thread may outlive this function, so it can't
+    // just borrow them.
+    let handle = thread::spawn(move || {
+        if let Err(e) = run(&root, &stop, &tx) {
+            let _ = tx.send(WatchMsg::Error(e.to_string()));
+        }
+    });
+    (rx, handle)
+}
+
+type BoxError = Box<dyn std::error::Error>;
+
+fn run(root: &Path, stop: &AtomicBool, tx: &Sender<WatchMsg>) -> Result<(), BoxError> {
+    // notify gets its own channel; we read from it here and debounce.
+    let (ev_tx, ev_rx) = mpsc::channel();
+    let mut watcher = notify::recommended_watcher(ev_tx)?;
+    // Start watching *before* the baseline walk so nothing is missed. Events
+    // that arrive meanwhile wait in the channel, and a change that matches the
+    // baseline is ignored by History anyway.
+    watcher.watch(root, RecursiveMode::Recursive)?;
+
+    let mut warned: HashSet<PathBuf> = HashSet::new();
+    let mut count = 0;
+    baseline(root, root, tx, &mut warned, &mut count, stop)?;
+    tx.send(WatchMsg::BaselineDone(count))?;
+
+    let mut debounce = Debounce::new();
+    // `Ordering::Relaxed` is the simplest memory ordering; fine for a flag.
+    while !stop.load(Ordering::Relaxed) {
+        match ev_rx.recv_timeout(TICK) {
+            Ok(Ok(event)) => debounce.add(&event, root),
+            Ok(Err(e)) => tx.send(WatchMsg::Error(e.to_string()))?,
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => break,
+        }
+        if debounce.ready() {
+            for rel in debounce.take() {
+                read_and_send(root, rel, tx, &mut warned)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+// What happened when we tried to read a file right now.
+enum ReadResult {
+    Text(String), // a normal text file
+    Missing,      // the file doesn't exist (any more)
+    Skip,         // a directory: nothing to do
+    TooBigOrBinary,
+}
+
+fn read_and_send(
+    root: &Path,
+    rel: PathBuf,
+    tx: &Sender<WatchMsg>,
+    warned: &mut HashSet<PathBuf>,
+) -> Result<(), BoxError> {
+    // We ignore what kind of event it was and read the file as it is NOW.
+    let msg = match read_file(&root.join(&rel)) {
+        Ok(ReadResult::Text(text)) => WatchMsg::Changed(rel, Some(text)),
+        Ok(ReadResult::Missing) => WatchMsg::Changed(rel, None),
+        Ok(ReadResult::Skip) => return Ok(()),
+        Ok(ReadResult::TooBigOrBinary) => {
+            // `insert` is true only the first time, so we warn once per path.
+            if !warned.insert(rel.clone()) {
+                return Ok(());
+            }
+            WatchMsg::Skipped(rel)
+        }
+        // Unreadable (permissions, ...): skip it quietly.
+        Err(_) => return Ok(()),
+    };
+    // If the receiver is gone the program is shutting down; `?` ends the thread.
+    tx.send(msg)?;
+    Ok(())
+}
+
+// Read a file, telling "missing" apart from real errors.
+fn read_file(path: &Path) -> io::Result<ReadResult> {
+    let meta = match fs::metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(ReadResult::Missing),
+        Err(e) => return Err(e),
+    };
+    if meta.is_dir() {
+        return Ok(ReadResult::Skip);
+    }
+    if meta.len() > MAX_FILE_SIZE {
+        return Ok(ReadResult::TooBigOrBinary);
+    }
+    match fs::read(path) {
+        // `from_utf8` fails if the bytes aren't valid text.
+        Ok(bytes) => Ok(match String::from_utf8(bytes) {
+            Ok(text) => ReadResult::Text(text),
+            Err(_) => ReadResult::TooBigOrBinary,
+        }),
+        // The file vanished between metadata() and read().
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(ReadResult::Missing),
+        Err(e) => Err(e),
+    }
+}
+
+// Walk `dir` (recursively, by calling itself) and send every text file as a
+// BaselineFile message.
+fn baseline(
+    root: &Path,
+    dir: &Path,
+    tx: &Sender<WatchMsg>,
+    warned: &mut HashSet<PathBuf>,
+    count: &mut usize,
+    stop: &AtomicBool,
+) -> Result<(), BoxError> {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) => {
+            // One unreadable folder shouldn't stop everything: report, go on.
+            tx.send(WatchMsg::Error(format!("{}: {e}", dir.display())))?;
+            return Ok(());
+        }
+    };
+    for entry in entries {
+        if stop.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        let path = entry?.path();
+        let rel = path.strip_prefix(root).unwrap_or(&path);
+        if is_ignored(rel) {
+            continue;
+        }
+        // Don't follow symlinks, so we can't loop forever.
+        let file_type = fs::symlink_metadata(&path)?.file_type();
+        if file_type.is_dir() {
+            baseline(root, &path, tx, warned, count, stop)?;
+        } else if file_type.is_file() {
+            match read_file(&path) {
+                Ok(ReadResult::Text(text)) => {
+                    tx.send(WatchMsg::BaselineFile(rel.to_path_buf(), text))?;
+                    *count += 1;
+                }
+                Ok(ReadResult::TooBigOrBinary) if warned.insert(rel.to_path_buf()) => {
+                    tx.send(WatchMsg::Skipped(rel.to_path_buf()))?;
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(())
+}
+
+// True if any folder/file name in the path is in the ignore list.
+fn is_ignored(rel: &Path) -> bool {
+    rel.components()
+        .any(|c| IGNORED.iter().any(|name| c.as_os_str() == *name))
+}
+
+// Collects changed paths until things have been quiet for QUIET_PERIOD.
+// A set holds each path once, so a file touched 10 times is read once.
+// BTreeSet keeps the paths sorted, so message order is stable.
+struct Debounce {
+    pending: BTreeSet<PathBuf>,
+    last_event: Instant,
+}
+
+impl Debounce {
+    fn new() -> Self {
+        Debounce {
+            pending: BTreeSet::new(),
+            last_event: Instant::now(),
+        }
+    }
+
+    // Note the (non-ignored) paths of one notify event, relative to `root`.
+    fn add(&mut self, event: &notify::Event, root: &Path) {
+        for path in &event.paths {
+            if let Ok(rel) = path.strip_prefix(root)
+                && !is_ignored(rel)
+            {
+                self.pending.insert(rel.to_path_buf());
+                self.last_event = Instant::now();
+            }
+        }
+    }
+
+    // Is there a batch whose quiet period has passed?
+    fn ready(&self) -> bool {
+        !self.pending.is_empty() && self.last_event.elapsed() >= QUIET_PERIOD
+    }
+
+    // Hand over the batch and leave the set empty.
+    fn take(&mut self) -> BTreeSet<PathBuf> {
+        std::mem::take(&mut self.pending)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ignores_git_target_and_node_modules() {
+        assert!(is_ignored(Path::new(".git/HEAD")));
+        assert!(is_ignored(Path::new("a/node_modules/x.js")));
+        assert!(is_ignored(Path::new("target/debug/rewind")));
+        assert!(!is_ignored(Path::new("src/main.rs")));
+    }
+
+    // Collect messages until `done` says stop or 5 seconds pass.
+    fn collect(rx: &Receiver<WatchMsg>, done: impl Fn(&[WatchMsg]) -> bool) -> Vec<WatchMsg> {
+        let mut got = Vec::new();
+        let end = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < end && !done(&got) {
+            if let Ok(msg) = rx.recv_timeout(Duration::from_millis(100)) {
+                got.push(msg);
+            }
+        }
+        got
+    }
+
+    #[test]
+    fn worker_sends_baseline_then_changes_and_stops() {
+        let dir = std::env::temp_dir().join(format!("rewind-test-{}", std::process::id()));
+        fs::create_dir_all(dir.join(".git")).unwrap();
+        fs::write(dir.join("old.txt"), "old\n").unwrap();
+        fs::write(dir.join("bin.dat"), [0xff, 0xfe, 0x00]).unwrap();
+        let root = dir.canonicalize().unwrap();
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let (rx, handle) = spawn(root.clone(), Arc::clone(&stop));
+
+        let msgs = collect(&rx, |m| {
+            m.iter().any(|x| matches!(x, WatchMsg::BaselineDone(_)))
+        });
+        assert!(msgs.contains(&WatchMsg::BaselineFile("old.txt".into(), "old\n".into())));
+        assert!(msgs.contains(&WatchMsg::Skipped("bin.dat".into())));
+        assert!(msgs.contains(&WatchMsg::BaselineDone(1)));
+
+        fs::write(root.join("new.txt"), "hi\n").unwrap();
+        fs::write(root.join(".git/ignored"), "x").unwrap();
+        let msgs = collect(&rx, |m| {
+            m.iter()
+                .any(|x| matches!(x, WatchMsg::Changed(p, Some(_)) if p == Path::new("new.txt")))
+        });
+        assert!(msgs.contains(&WatchMsg::Changed("new.txt".into(), Some("hi\n".into()))));
+        assert!(
+            !msgs
+                .iter()
+                .any(|m| matches!(m, WatchMsg::Changed(p, _) if p.starts_with(".git")))
+        );
+
+        stop.store(true, Ordering::Relaxed);
+        let end = Instant::now() + Duration::from_secs(2);
+        while !handle.is_finished() && Instant::now() < end {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(handle.is_finished(), "worker did not stop");
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
