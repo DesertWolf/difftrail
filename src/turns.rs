@@ -81,6 +81,9 @@ pub struct FileTotals {
     pub path: PathBuf,
     pub added: usize,
     pub removed: usize,
+    // Session mode only: listed because it was already different from the
+    // baseline at launch, with no snapshot of its own. Always false for turns.
+    pub pre_existing: bool,
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -126,6 +129,7 @@ pub fn summarize(history: &History, turn: &Turn, upto_index: usize) -> TurnSumma
             path: path.to_path_buf(),
             added: d.added,
             removed: d.removed,
+            pre_existing: false,
         });
     }
     summary
@@ -232,7 +236,8 @@ mod tests {
     #[test]
     fn summaries_compare_with_the_start_of_the_turn() {
         let mut h = History::new();
-        h.set_baseline("a.rs".into(), "1\n2\n3\n".into());
+        h.set_start("a.rs".into(), "1\n2\n3\n".into());
+        h.finish_baseline(crate::snapshot::BaselineSource::Start);
         h.record(Path::new("a.rs"), Some("1\nTWO\n3\n".into())); // idx 0: turn 0
         h.record(Path::new("b.rs"), Some("new\n".into())); // idx 1: turn 1
         h.record(Path::new("a.rs"), Some("1\nTWO\n3\n4\n".into())); // idx 2: turn 1

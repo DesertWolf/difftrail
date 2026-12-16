@@ -1,6 +1,7 @@
 // Rewind: watch a folder, record real changes as snapshots, show diffs.
 // Default is a full-screen terminal UI (ratatui); `--log` prints to stdout.
 // `--turn-gap <seconds>` sets how long a pause starts a new turn (default 3).
+// `--baseline auto|git|start` picks what session mode compares against.
 //
 // Threads: a worker thread (watcher.rs) watches and reads files and sends
 // messages; this main thread owns all the state (History) and the screen.
@@ -18,6 +19,7 @@
 mod app;
 mod debuglog;
 mod diff;
+mod git;
 mod logmode;
 mod rules;
 mod snapshot;
@@ -50,12 +52,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut show_diff = true;
     let mut debug_log: Option<String> = None;
     let mut turn_gap = turns::DEFAULT_GAP;
+    let mut baseline_mode = git::BaselineMode::Auto;
     let mut path_arg: Option<String> = None;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--log" => log_mode = true,
             "--no-diff" => show_diff = false,
+            "--baseline" => {
+                let text = args.next().ok_or("--baseline needs auto, git or start")?;
+                baseline_mode = git::BaselineMode::parse(&text).ok_or_else(|| {
+                    format!("--baseline: '{text}' is not one of auto, git, start")
+                })?;
+            }
             "--turn-gap" => {
                 let text = args.next().ok_or("--turn-gap needs a number of seconds")?;
                 let seconds: f64 = text
@@ -85,7 +94,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // finish. `Arc::clone` makes a second owner of the same flag (it does not
     // copy the bool).
     let stop = Arc::new(AtomicBool::new(false));
-    let (rx, worker) = watcher::spawn(root.clone(), Arc::clone(&stop))?;
+    // Decide the baseline before starting anything, so a wrong `--baseline git`
+    // is reported straight away (the string error becomes the message).
+    let baseline = git::resolve(&git::Git::system(), baseline_mode, &root)?;
+    let (rx, worker) = watcher::spawn(root.clone(), Arc::clone(&stop), baseline)?;
 
     if log_mode {
         let result = logmode::run_log(&root, &rx, &stop, show_diff);

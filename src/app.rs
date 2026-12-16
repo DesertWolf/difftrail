@@ -1,6 +1,7 @@
 // All the program's screen state lives in `App`. The UI code (ui.rs) only
 // reads it; key presses and new snapshots are the only things that change it.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -56,7 +57,8 @@ pub struct App {
     pub show_files: bool,
     // Baseline loading progress, for the empty diff pane.
     pub baseline_done: bool,
-    pub baseline_files: usize,
+    pub baseline_files: usize, // files loaded from disk so far
+    pub head_files: usize,     // files loaded from the git baseline so far
     // The latest message for the status bar and when it appeared; it fades
     // after NOTICE_TTL. Nothing may print while the UI is up, so every message
     // (errors, skipped files) comes through here.
@@ -72,7 +74,9 @@ pub struct Notice {
 // What the right-hand pane shows.
 pub struct CurrentDiff {
     pub path: PathBuf,
-    pub id: usize,
+    // The snapshot shown, or None for a pre-existing change that has no
+    // snapshot (it was already different from the baseline at launch).
+    pub id: Option<usize>,
     pub kind: ChangeKind,
     pub mode: CompareMode,
     // (this turn's number, how many turns), both counting from 1.
@@ -99,6 +103,7 @@ impl App {
             show_files: false,
             baseline_done: true,
             baseline_files: 0,
+            head_files: 0,
             notice: None,
         }
     }
@@ -121,14 +126,27 @@ impl App {
     // needs a lock.
     pub fn apply(&mut self, msg: WatchMsg) -> bool {
         match msg {
-            WatchMsg::BaselineFile(path, text) => {
-                self.history.set_baseline(path, text);
+            WatchMsg::StartFile(path, text) => {
+                self.history.set_start(path, text);
                 self.baseline_files += 1;
                 true
             }
-            WatchMsg::BaselineDone(n) => {
+            WatchMsg::BaselineFile(path, text) => {
+                self.history.set_git_baseline(path, text);
+                self.head_files += 1;
+                true
+            }
+            WatchMsg::BaselineDone {
+                files,
+                source,
+                note,
+            } => {
+                self.history.finish_baseline(source);
                 self.baseline_done = true;
-                self.baseline_files = n;
+                self.baseline_files = files;
+                if let Some(note) = note {
+                    self.set_notice(note, false);
+                }
                 true
             }
             WatchMsg::Changed(path, contents) => {
@@ -220,13 +238,31 @@ impl App {
 
     // The paths in the file list, in order, without computing any diffs.
     fn listed_paths(&self) -> Vec<&Path> {
+        match self.mode {
+            CompareMode::Turn => match self.playhead_turn() {
+                Some(turn) => turns::files_touched(&self.history, &turn, self.playhead),
+                None => Vec::new(),
+            },
+            CompareMode::Step => self.snapshot_paths(),
+            // Session mode also lists what was already different from the
+            // baseline at launch, even if nothing changed since then.
+            CompareMode::Session => {
+                let mut paths = self.snapshot_paths();
+                let seen: HashSet<&Path> = paths.iter().copied().collect();
+                for path in self.history.launch_changes() {
+                    if !seen.contains(path.as_path()) {
+                        paths.push(path.as_path());
+                    }
+                }
+                paths
+            }
+        }
+    }
+
+    // Files with at least one snapshot up to the playhead, newest first.
+    fn snapshot_paths(&self) -> Vec<&Path> {
         if self.history.snapshots.is_empty() {
             return Vec::new();
-        }
-        if self.mode == CompareMode::Turn
-            && let Some(turn) = self.playhead_turn()
-        {
-            return turns::files_touched(&self.history, &turn, self.playhead);
         }
         self.history.files_at(self.playhead_id())
     }
@@ -264,70 +300,82 @@ impl App {
 
     // The file list as of the playhead, with totals. Recomputed on demand;
     // the UI calls this every frame (immediate mode).
+    // The file list as of the playhead, with totals. Recomputed on demand;
+    // the UI calls this every frame (immediate mode).
     pub fn files(&self) -> Vec<FileEntry> {
-        if self.history.snapshots.is_empty() {
-            return Vec::new();
-        }
         // Turn mode: only files touched in this turn, with turn-level totals.
-        if self.mode == CompareMode::Turn
-            && let Some(summary) = self.turn_summary()
-        {
-            return summary.files;
+        if self.mode == CompareMode::Turn {
+            return self.turn_summary().map(|s| s.files).unwrap_or_default();
         }
         let p = self.playhead_id();
-        self.history
-            .files_at(p)
+        let session = self.mode == CompareMode::Session;
+        self.listed_paths()
             .into_iter()
             .map(|path| {
                 // The file's contents as of the playhead (None if deleted by then).
-                let now = self
-                    .history
-                    .latest_for(path, p)
-                    .and_then(|s| s.contents.as_deref());
-                let d = diff_text(
-                    self.history.baseline_of(path).unwrap_or(""),
-                    now.unwrap_or(""),
-                );
+                let now = self.history.contents_at(path, p);
+                // Session totals count from the baseline (HEAD in git mode);
+                // step mode counts from what was on disk at launch.
+                let from = if session {
+                    self.history.baseline_of(path)
+                } else {
+                    self.history.start_of(path)
+                };
+                let d = diff_text(from.unwrap_or(""), now.unwrap_or(""));
                 FileEntry {
                     path: path.to_path_buf(),
                     added: d.added,
                     removed: d.removed,
+                    // Listed only because it differed at launch: no snapshot.
+                    pre_existing: session && self.history.latest_for(path, p).is_none(),
                 }
             })
             .collect()
     }
 
-    // The selected file as of the playhead: its newest snapshot with
-    // id <= playhead, diffed against what came before it.
+    // The selected file as of the playhead, diffed according to the mode.
     pub fn current_diff(&self) -> Option<CurrentDiff> {
-        if self.history.snapshots.is_empty() {
-            return None;
-        }
         let p = self.playhead_id();
         let paths = self.listed_paths();
         let path = *paths.get(self.selected)?;
-        let snap = self.history.latest_for(path, p)?;
+        let snap = self.history.latest_for(path, p);
         // What we compare depends on the mode:
         //  Step:    the snapshot against the one just before it.
         //  Turn:    as of the playhead against just before the turn started.
         //  Session: as of the playhead against the baseline.
-        let turn = self.playhead_turn();
-        let (old, new) = match (self.mode, turn) {
-            (CompareMode::Turn, Some(t)) => (
-                self.history.contents_at(path, t.first),
+        let (old, new, id, kind) = match (self.mode, snap, self.playhead_turn()) {
+            (CompareMode::Turn, Some(snap), Some(turn)) => (
+                self.history.contents_at(path, turn.first),
                 self.history.contents_at(path, p),
+                Some(snap.id),
+                snap.kind,
             ),
-            (CompareMode::Session, _) => (
-                self.history.baseline_of(path),
-                self.history.contents_at(path, p),
+            (CompareMode::Session, snap, _) => {
+                let old = self.history.baseline_of(path);
+                let new = self.history.contents_at(path, p);
+                // A pre-existing change has no snapshot, so work out its
+                // kind from the two sides.
+                let kind = match (snap, old, new) {
+                    (Some(snap), _, _) => snap.kind,
+                    (None, None, Some(_)) => ChangeKind::Created,
+                    (None, Some(_), None) => ChangeKind::Deleted,
+                    (None, _, _) => ChangeKind::Modified,
+                };
+                (old, new, snap.map(|s| s.id), kind)
+            }
+            (CompareMode::Step, Some(snap), _) => (
+                self.history.before(snap.id),
+                snap.contents.as_deref(),
+                Some(snap.id),
+                snap.kind,
             ),
-            _ => (self.history.before(snap.id), snap.contents.as_deref()),
+            _ => return None,
         };
         let diff = diff_text(old.unwrap_or(""), new.unwrap_or(""));
         Some(CurrentDiff {
             path: path.to_path_buf(),
-            id: snap.id,
-            kind: snap.kind,
+            id,
+            kind,
             mode: self.mode,
             turn: self.turn_position(),
             diff,
@@ -613,7 +661,7 @@ mod tests {
         assert_eq!((app.selected, app.scroll), (0, 0));
         let cur = app.current_diff().unwrap();
         assert_eq!(cur.path, PathBuf::from("b.txt"));
-        assert_eq!(cur.id, 24); // snapshot id = playhead + 1
+        assert_eq!(cur.id, Some(24)); // snapshot id = playhead + 1
         app.handle_key(key(KeyCode::Left)); // playhead 22 = a.txt
         assert_eq!(app.current_diff().unwrap().path, PathBuf::from("a.txt"));
     }
@@ -625,7 +673,7 @@ mod tests {
         app.handle_key(key(KeyCode::Down));
         let cur = app.current_diff().unwrap();
         assert_eq!(cur.path, PathBuf::from("b.txt"));
-        assert_eq!(cur.id, 10);
+        assert_eq!(cur.id, Some(10));
     }
 
     #[test]
@@ -735,10 +783,14 @@ mod tests {
         let mut app = App::loading(PathBuf::from("/proj"));
         assert!(!app.baseline_done);
 
-        assert!(app.apply(WatchMsg::BaselineFile("a.txt".into(), "one\n".into())));
-        assert!(app.apply(WatchMsg::BaselineFile("b.txt".into(), "two\n".into())));
+        assert!(app.apply(WatchMsg::StartFile("a.txt".into(), "one\n".into())));
+        assert!(app.apply(WatchMsg::StartFile("b.txt".into(), "two\n".into())));
         assert_eq!(app.baseline_files, 2);
-        assert!(app.apply(WatchMsg::BaselineDone(2)));
+        assert!(app.apply(WatchMsg::BaselineDone {
+            files: 2,
+            source: crate::snapshot::BaselineSource::Start,
+            note: None
+        }));
         assert!(app.baseline_done);
         assert!(app.history.snapshots.is_empty());
 
@@ -747,7 +799,7 @@ mod tests {
         // A real edit is recorded and diffed against the baseline.
         assert!(change(&mut app, "a.txt", "ONE\n"));
         let cur = app.current_diff().unwrap();
-        assert_eq!((cur.id, cur.diff.added, cur.diff.removed), (1, 1, 1));
+        assert_eq!((cur.id, cur.diff.added, cur.diff.removed), (Some(1), 1, 1));
         // Deleting an unknown file doesn't redraw.
         assert!(!app.apply(WatchMsg::Changed("ghost.txt".into(), None)));
         // Deleting a known one does.
@@ -779,7 +831,8 @@ mod tests {
     #[test]
     fn v_toggles_between_step_and_session_diffs() {
         let mut h = History::new();
-        h.set_baseline(PathBuf::from("a.txt"), "1\n2\n3\n".into());
+        h.set_start(PathBuf::from("a.txt"), "1\n2\n3\n".into());
+        h.finish_baseline(crate::snapshot::BaselineSource::Start);
         h.record(Path::new("a.txt"), Some("1\nTWO\n3\n".into())); // #1
         h.record(Path::new("a.txt"), Some("1\nTWO\nTHREE\n".into())); // #2
         let mut app = App::new(PathBuf::from("/proj"), h);
@@ -796,7 +849,7 @@ mod tests {
         // Session: both edits against the baseline.
         let session = app.current_diff().unwrap();
         assert_eq!((session.diff.added, session.diff.removed), (2, 2));
-        assert_eq!(session.id, 2);
+        assert_eq!(session.id, Some(2));
 
         // Session mode follows the playhead: as of #1 only one line differs.
         app.set_playhead(0);
@@ -810,7 +863,8 @@ mod tests {
     #[test]
     fn session_mode_for_created_and_deleted_files() {
         let mut h = History::new();
-        h.set_baseline(PathBuf::from("old.txt"), "a\nb\n".into());
+        h.set_start(PathBuf::from("old.txt"), "a\nb\n".into());
+        h.finish_baseline(crate::snapshot::BaselineSource::Start);
         h.record(Path::new("new.txt"), Some("x\n".into())); // #1
         h.record(Path::new("old.txt"), None); // #2
         let mut app = App::new(PathBuf::from("/proj"), h);
@@ -859,7 +913,8 @@ mod tests {
     // baseline for a.rs. Snapshot indexes: 0 | 1 2 3 | 4.
     fn turns_app() -> App {
         let mut h = History::new();
-        h.set_baseline(PathBuf::from("a.rs"), "1\n2\n3\n".into());
+        h.set_start(PathBuf::from("a.rs"), "1\n2\n3\n".into());
+        h.finish_baseline(crate::snapshot::BaselineSource::Start);
         h.record(Path::new("a.rs"), Some("1\nTWO\n3\n".into()));
         h.record(Path::new("b.rs"), Some("new\n".into()));
         h.record(Path::new("a.rs"), Some("1\nTWO\n3\n4\n".into()));
@@ -1011,5 +1066,162 @@ mod tests {
         // A clock that went backwards is not "editing" and doesn't panic.
         app.history.snapshots.last_mut().unwrap().time = now + chrono::TimeDelta::seconds(500);
         assert!(!app.is_editing());
+    }
+
+    // ---- git baseline: pre-existing changes ----
+
+    // On disk at launch: a.txt edited, c.txt untracked, d.txt same as HEAD;
+    // b.txt is in HEAD but deleted from disk.
+    fn git_app() -> App {
+        use crate::snapshot::BaselineSource;
+        let mut h = History::new();
+        h.set_start("a.txt".into(), "edited\n".into());
+        h.set_start("c.txt".into(), "untracked\n".into());
+        h.set_start("d.txt".into(), "same\n".into());
+        h.set_git_baseline("a.txt".into(), "committed\n".into());
+        h.set_git_baseline("b.txt".into(), "was here\n".into());
+        h.set_git_baseline("d.txt".into(), "same\n".into());
+        h.finish_baseline(BaselineSource::Git {
+            head: "a1b2c3d".into(),
+        });
+        let mut app = App::new(PathBuf::from("/proj"), h);
+        app.mode = CompareMode::Session;
+        app
+    }
+
+    #[test]
+    fn session_lists_pre_existing_changes_even_with_no_snapshots() {
+        let mut app = git_app();
+        assert!(app.history.snapshots.is_empty());
+        let rows: Vec<_> = app
+            .files()
+            .iter()
+            .map(|f| {
+                (
+                    f.path.to_str().unwrap().to_string(),
+                    f.added,
+                    f.removed,
+                    f.pre_existing,
+                )
+            })
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("a.txt".to_string(), 1, 1, true), // modified vs HEAD
+                ("b.txt".to_string(), 0, 1, true), // deleted from disk
+                ("c.txt".to_string(), 1, 0, true), // untracked: created
+            ]
+        );
+
+        // Each one has a diff and a kind, but no snapshot.
+        let kinds: Vec<_> = (0..3)
+            .map(|i| {
+                app.selected = i;
+                let cur = app.current_diff().unwrap();
+                assert_eq!(cur.id, None);
+                cur.kind
+            })
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                ChangeKind::Modified,
+                ChangeKind::Deleted,
+                ChangeKind::Created
+            ]
+        );
+        // Navigation works over them.
+        app.selected = 0;
+        app.select_next();
+        app.select_next();
+        app.select_next();
+        assert_eq!(app.selected, 2);
+    }
+
+    #[test]
+    fn step_and_turn_modes_ignore_pre_existing_changes() {
+        let mut app = git_app();
+        app.mode = CompareMode::Step;
+        assert!(app.files().is_empty());
+        assert!(app.current_diff().is_none());
+        app.mode = CompareMode::Turn;
+        assert!(app.files().is_empty());
+        assert!(app.current_diff().is_none());
+    }
+
+    #[test]
+    fn a_file_changed_this_session_is_listed_once_and_not_marked_pre_existing() {
+        let mut app = git_app();
+        app.apply(WatchMsg::Changed(
+            "a.txt".into(),
+            Some("edited again\n".into()),
+        ));
+        app.apply(WatchMsg::Changed("new.txt".into(), Some("hello\n".into())));
+        let files = app.files();
+        let names: Vec<_> = files.iter().map(|f| f.path.to_str().unwrap()).collect();
+        // Snapshot files first (newest first), then the untouched pre-existing ones.
+        assert_eq!(names, ["new.txt", "a.txt", "b.txt", "c.txt"]);
+        let marks: Vec<_> = files.iter().map(|f| f.pre_existing).collect();
+        assert_eq!(marks, [false, false, true, true]);
+        // a.txt's session totals are against HEAD, not against the disk at launch.
+        let a = &files[1];
+        assert_eq!((a.added, a.removed), (1, 1));
+        let cur = {
+            app.selected = 1;
+            app.current_diff().unwrap()
+        };
+        assert_eq!(cur.id, Some(1));
+        // Step mode: that same file's list total counts from the launch state.
+        app.mode = CompareMode::Step;
+        let step_a = app
+            .files()
+            .into_iter()
+            .find(|f| f.path.as_path() == std::path::Path::new("a.txt"))
+            .unwrap();
+        assert_eq!((step_a.added, step_a.removed), (1, 1));
+        assert!(!step_a.pre_existing);
+
+        // Earlier on the timeline a.txt had no snapshot yet: it is back to
+        // being a pre-existing change, shown as of the launch state.
+        app.mode = CompareMode::Session;
+        app.set_playhead(1); // only new.txt's snapshot... playhead 1 = snapshot #2
+        app.set_playhead(0); // snapshot #1 = a.txt itself
+        assert!(
+            !app.files()
+                .iter()
+                .find(|f| f.path.as_path() == std::path::Path::new("a.txt"))
+                .unwrap()
+                .pre_existing
+        );
+    }
+
+    #[test]
+    fn baseline_done_sets_the_baseline_and_shows_the_note() {
+        let mut app = App::loading(PathBuf::from("/proj"));
+        app.apply(WatchMsg::StartFile("a.txt".into(), "disk\n".into()));
+        app.apply(WatchMsg::BaselineFile("a.txt".into(), "head\n".into()));
+        assert_eq!((app.baseline_files, app.head_files), (1, 1));
+        assert!(app.apply(WatchMsg::BaselineDone {
+            files: 1,
+            source: crate::snapshot::BaselineSource::Git {
+                head: "abc1234".into()
+            },
+            note: None,
+        }));
+        assert_eq!(app.history.baseline_label(), "HEAD abc1234");
+        assert!(app.notice.is_none());
+        assert_eq!(app.history.launch_changes(), [PathBuf::from("a.txt")]);
+
+        // A fallback comes with a note for the status bar.
+        let mut app = App::loading(PathBuf::from("/proj"));
+        app.apply(WatchMsg::BaselineDone {
+            files: 0,
+            source: crate::snapshot::BaselineSource::Start,
+            note: Some("git not found: using start baseline".into()),
+        });
+        assert_eq!(app.history.baseline_label(), "start");
+        let n = app.notice.as_ref().unwrap();
+        assert!(!n.is_error && n.text.contains("git not found"));
     }
 }

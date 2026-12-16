@@ -235,12 +235,20 @@ fn draw_file_list(frame: &mut Frame, area: Rect, app: &App, files: &[FileEntry])
         .enumerate()
         .map(|(i, f)| {
             // Build the row as a `Line` made of colored `Span`s.
-            let dot = if i == 0 { "● " } else { "  " };
+            // ● = the file of the snapshot under the playhead. ◦ (dim) = it was
+            // already different from the baseline at launch: not this session.
+            let (dot, dot_style) = if f.pre_existing {
+                ("◦ ", DIM)
+            } else if i == 0 {
+                ("● ", GREEN)
+            } else {
+                ("  ", GREEN)
+            };
             let counts = format!(" +{} -{}", f.added, f.removed);
             let room = inner_width.saturating_sub(dot.chars().count() + counts.chars().count());
             let name = shorten_path(&f.path.display().to_string(), room);
             ListItem::new(Line::from(vec![
-                Span::styled(dot, GREEN),
+                Span::styled(dot, dot_style),
                 Span::raw(name),
                 Span::styled(format!(" +{}", f.added), GREEN),
                 Span::styled(format!(" -{}", f.removed), RED),
@@ -295,6 +303,8 @@ fn draw_diff(frame: &mut Frame, area: Rect, app: &App) {
         // Empty state: a one-line message in the vertical middle.
         let message = if app.baseline_done {
             "Waiting for changes…".to_string()
+        } else if app.head_files > 0 {
+            format!("Loading baseline… {} files from HEAD", app.head_files)
         } else {
             format!("Loading baseline… {} files", app.baseline_files)
         };
@@ -324,11 +334,11 @@ fn draw_diff(frame: &mut Frame, area: Rect, app: &App) {
         (CompareMode::Turn, Some((n, total))) => format!("[turn {n}/{total}]"),
         (CompareMode::Turn, None) => "[turn]".to_string(),
     };
-    let rest = format!(
-        " · snapshot #{} · {} {mode_tag} ",
-        current.id,
-        current.kind.label()
-    );
+    let what = match current.id {
+        Some(id) => format!("snapshot #{id}"),
+        None => "before launch".to_string(), // a pre-existing change
+    };
+    let rest = format!(" · {what} · {} {mode_tag} ", current.kind.label());
     let path_room = (area.width as usize).saturating_sub(2 + 1 + rest.chars().count());
     let title = format!(
         " {}{rest}",
@@ -402,22 +412,30 @@ const STEPS: &[(usize, u8)] = &[
     (1, 4),
     (2, 4),
     (2, 3),
-    (2, 2),
+    (3, 3),
     (3, 2),
+    (4, 2),
 ];
 
 // `narrow`: the file list is hidden and Tab is the only way to show it, so in
 // that layout the Tab hint is important. In the others it does nothing, so
 // it isn't shown at all.
-pub fn status_line(root: &Path, snapshots: usize, width: usize, narrow: bool) -> String {
+pub fn status_line(
+    root: &Path,
+    snapshots: usize,
+    baseline: &str,
+    width: usize,
+    narrow: bool,
+) -> String {
     let full = root.display().to_string();
     let name = root
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_else(|| full.clone());
     let lefts = [
-        format!("watching {full} · {snapshots} snapshots"),
-        format!("watching {name} · {snapshots} snapshots"),
+        format!("watching {full} · {snapshots} snapshots · baseline {baseline}"),
+        format!("watching {name} · {snapshots} snapshots · baseline {baseline}"),
+        format!("{snapshots} snapshots · baseline {baseline}"),
         format!("{snapshots} snapshots"),
         String::new(),
     ];
@@ -478,6 +496,7 @@ fn draw_status(frame: &mut Frame, area: Rect, app: &App, mode: LayoutMode) {
     let text = status_line(
         &app.root,
         app.history.snapshots.len(),
+        &app.history.baseline_label(),
         area.width as usize,
         mode == LayoutMode::Narrow,
     );
@@ -504,6 +523,15 @@ const HELP: &[(&str, &str)] = &[
     ("q  Esc  Ctrl+C", "quit"),
 ];
 
+// What the baseline is (the status bar shows which one is in use).
+const BASELINE_HELP: &[&str] = &[
+    "Baseline: what session mode compares with",
+    "  HEAD a1b2c3d  the last git commit, read once at launch",
+    "  start         the files as they were when Rewind started",
+    "  ◦ marks changes that were already there at launch.",
+    "  A commit made during the session is not picked up (TODO).",
+];
+
 fn draw_help(frame: &mut Frame, area: Rect) {
     let key_width = HELP
         .iter()
@@ -520,7 +548,10 @@ fn draw_help(frame: &mut Frame, area: Rect) {
         })
         .collect();
     lines.push(Line::from(""));
-    lines.push(Line::from(Span::styled("press any key to close", DIM)));
+    for (i, text) in BASELINE_HELP.iter().enumerate() {
+        let style = if i == 0 { CYAN } else { Style::new() };
+        lines.push(Line::from(Span::styled(*text, style)));
+    }
 
     // Centre a box that fits its text, but never bigger than the screen.
     let want_w = lines.iter().map(|l| l.width()).max().unwrap_or(0) as u16 + 4;
@@ -535,7 +566,12 @@ fn draw_help(frame: &mut Frame, area: Rect) {
     );
     frame.render_widget(Clear, popup);
     frame.render_widget(
-        Paragraph::new(lines).block(Block::bordered().title(" Help ")),
+        Paragraph::new(lines).block(
+            Block::bordered()
+                .title(" Help ")
+                // On the bottom border so it can't be cut off on short screens.
+                .title_bottom(" press any key to close "),
+        ),
         popup,
     );
 }
@@ -573,7 +609,8 @@ mod tests {
     fn fake_app() -> App {
         use chrono::{Local, TimeZone};
         let mut h = History::new();
-        h.set_baseline(PathBuf::from("src/a.txt"), "one\ntwo\nthree\n".into());
+        h.set_start(PathBuf::from("src/a.txt"), "one\ntwo\nthree\n".into());
+        h.finish_baseline(crate::snapshot::BaselineSource::Start);
         let rec = |h: &mut History, path: &str, text: Option<&str>| {
             h.record(Path::new(path), text.map(String::from));
         };
@@ -676,23 +713,24 @@ mod tests {
         let hint_texts: Vec<&str> = HINTS.iter().map(|(_, t)| *t).collect();
         for narrow in [false, true] {
             for width in 0..=200 {
-                let line = status_line(root, 12, width, narrow);
+                let line = status_line(root, 12, "start", width, narrow);
                 assert!(line.chars().count() <= width, "w{width}: {line:?}");
                 // Always ends on a complete hint or the snapshot count.
                 let whole = line.is_empty()
                     || line.ends_with("snapshots")
+                    || line.ends_with("baseline start")
                     || hint_texts.iter().any(|t| line.ends_with(t));
                 assert!(whole, "w{width}: {line:?}");
             }
         }
-        let wide = status_line(root, 12, 200, false);
+        let wide = status_line(root, 12, "start", 200, false);
         assert!(wide.starts_with("watching /home/me/projects/rewind · 12 snapshots · "));
         assert!(!wide.contains("Tab"));
         for t in hint_texts.iter().filter(|t| !t.starts_with("Tab")) {
             assert!(wide.contains(t), "{t}");
         }
         // Squeezed: least important hints go first, `q quit` and `? help` last.
-        let tight = status_line(root, 12, 50, true);
+        let tight = status_line(root, 12, "start", 50, true);
         assert!(
             tight.contains("q quit") && tight.contains("? help"),
             "{tight}"
@@ -701,13 +739,14 @@ mod tests {
             !tight.contains("j/k scroll") && !tight.contains("v mode"),
             "{tight}"
         );
-        assert!(status_line(root, 12, 150, true).contains("Tab files"));
+        assert!(status_line(root, 12, "start", 150, true).contains("Tab files"));
     }
 
     #[test]
     fn renders_two_panes_and_status() {
         let mut h = History::new();
-        h.set_baseline(PathBuf::from("src/a.txt"), "one\ntwo\nthree\n".into());
+        h.set_start(PathBuf::from("src/a.txt"), "one\ntwo\nthree\n".into());
+        h.finish_baseline(crate::snapshot::BaselineSource::Start);
         h.record(
             Path::new("src/a.txt"),
             Some("one\nTWO\nthree\nfour\n".into()),
@@ -724,7 +763,10 @@ mod tests {
         assert!(screen.contains("b.txt · snapshot #2 · created [step]"));
         assert!(screen.contains("+hello"));
         assert!(screen.contains("@@ -0,0 +1,2 @@"));
-        assert!(screen.contains("watching /proj · 2 snapshots · "));
+        assert!(
+            screen.contains("2 snapshots · baseline start · "),
+            "{screen}"
+        );
         assert!(screen.contains("q quit"));
     }
 
@@ -766,10 +808,14 @@ mod tests {
     #[test]
     fn renders_live_badge_and_loading_state() {
         let mut app = App::loading(PathBuf::from("/proj"));
-        app.apply(WatchMsg::BaselineFile("a".into(), "x".into()));
+        app.apply(WatchMsg::StartFile("a".into(), "x".into()));
         let screen = render(&app, 80, 20);
         assert!(screen.contains("Loading baseline… 1 files"));
-        app.apply(WatchMsg::BaselineDone(1));
+        app.apply(WatchMsg::BaselineDone {
+            files: 1,
+            source: crate::snapshot::BaselineSource::Start,
+            note: None,
+        });
         app.apply(WatchMsg::Changed("a".into(), Some("y".into())));
         let screen = render(&app, 80, 20);
         assert!(screen.contains("● LIVE"));
@@ -899,7 +945,7 @@ mod tests {
     // and measure exactly one column.
     #[test]
     fn only_single_width_glyphs() {
-        const ALLOWED: &str = "│┃┌┐└┘─…·→←↑↓●‖";
+        const ALLOWED: &str = "│┃┌┐└┘─…·→←↑↓●◦‖";
         let mut app = fake_app();
         let mut screens = vec![
             render(&app, 140, 30),
@@ -916,6 +962,7 @@ mod tests {
         screens.push(render(&app, 100, 30));
         app.live = true;
         screens.push(render(&app, 100, 24));
+        screens.push(render(&git_session_app(), 100, 24));
         for screen in screens {
             for c in screen.chars().filter(|c| !c.is_ascii() && *c != '\n') {
                 assert!(
@@ -937,8 +984,10 @@ mod tests {
     fn turns_frame_app() -> App {
         use chrono::{Local, TimeDelta, TimeZone};
         let mut h = History::new();
-        h.set_baseline(PathBuf::from("src/a.rs"), "fn a() {}\n".into());
-        h.set_baseline(PathBuf::from("README.md"), "# Rewind\n".into());
+        h.set_start(PathBuf::from("src/a.rs"), "fn a() {}\n".into());
+        h.finish_baseline(crate::snapshot::BaselineSource::Start);
+        h.set_start(PathBuf::from("README.md"), "# Rewind\n".into());
+        h.finish_baseline(crate::snapshot::BaselineSource::Start);
         let rec = |h: &mut History, path: &str, text: &str| {
             h.record(Path::new(path), Some(text.to_string()));
         };
@@ -1011,5 +1060,73 @@ mod tests {
         let screen = render(&app, 100, 24);
         assert!(screen.contains("● LIVE"));
         assert!(!screen.contains("editing"), "{screen}");
+    }
+
+    // Session mode with a git baseline: README.md already differed from HEAD
+    // at launch (an uncommitted line), and src/a.rs changed during the session.
+    fn git_session_app() -> App {
+        use crate::snapshot::BaselineSource;
+        let mut h = History::new();
+        h.set_start("README.md".into(), "# Rewind\nuncommitted line\n".into());
+        h.set_start("src/a.rs".into(), "fn a() {}\n".into());
+        h.set_git_baseline("README.md".into(), "# Rewind\n".into());
+        h.set_git_baseline("src/a.rs".into(), "fn a() {}\n".into());
+        h.finish_baseline(BaselineSource::Git {
+            head: "a1b2c3d".into(),
+        });
+        h.record(Path::new("src/a.rs"), Some("fn a() {}\nfn b() {}\n".into()));
+        let mut app = App::new(PathBuf::from("/proj"), h);
+        app.mode = crate::app::CompareMode::Session;
+        app
+    }
+
+    #[test]
+    fn session_mode_frame_with_a_pre_existing_change_100x24() {
+        let mut app = git_session_app();
+        let screen = render(&app, 100, 24);
+        println!("{screen}");
+
+        // ● on the file the AI changed this session, ◦ on the pre-existing one.
+        assert!(screen.contains(">● src/a.rs +1 -0"), "{screen}");
+        assert!(screen.contains(" ◦ README.md +1 -0"), "{screen}");
+        assert!(screen.contains("src/a.rs · snapshot #1 · modified [session]"));
+        assert!(screen.contains("baseline HEAD a1b2c3d"), "{screen}");
+
+        // Selecting the pre-existing file shows its diff against HEAD.
+        press(&mut app, KeyCode::Down);
+        let screen = render(&app, 100, 24);
+        println!("{screen}");
+        assert!(
+            screen.contains("README.md · before launch · modified [session]"),
+            "{screen}"
+        );
+        assert!(screen.contains("+uncommitted line"));
+    }
+
+    #[test]
+    fn the_help_explains_both_baselines_and_the_head_limitation() {
+        let mut app = git_session_app();
+        press(&mut app, KeyCode::Char('?'));
+        let screen = render(&app, 100, 30);
+        println!("{screen}");
+        for needle in [
+            "HEAD a1b2c3d",
+            "the last git commit",
+            "start",
+            "◦ marks changes",
+            "not picked up (TODO)",
+        ] {
+            assert!(screen.contains(needle), "{needle}");
+        }
+        // The close hint survives even on a short screen.
+        assert!(render(&app, 100, 20).contains("press any key to close"));
+    }
+
+    #[test]
+    fn loading_message_counts_head_files_too() {
+        let mut app = App::loading(PathBuf::from("/proj"));
+        app.apply(WatchMsg::StartFile("a".into(), "x".into()));
+        app.apply(WatchMsg::BaselineFile("a".into(), "w".into()));
+        assert!(render(&app, 80, 20).contains("Loading baseline… 1 files from HEAD"));
     }
 }

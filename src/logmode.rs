@@ -60,8 +60,22 @@ pub fn run_log(
 fn log_msg(msg: WatchMsg, history: &mut History, show_diff: bool) {
     // `match` on an enum: Rust makes us handle every variant.
     match msg {
-        WatchMsg::BaselineFile(path, text) => history.set_baseline(path, text),
-        WatchMsg::BaselineDone(n) => println!("Baseline: {n} files"),
+        WatchMsg::StartFile(path, text) => history.set_start(path, text),
+        WatchMsg::BaselineFile(path, text) => history.set_git_baseline(path, text),
+        WatchMsg::BaselineDone {
+            files,
+            source,
+            note,
+        } => {
+            history.finish_baseline(source);
+            println!(
+                "Baseline: {files} files (baseline {})",
+                history.baseline_label()
+            );
+            if let Some(note) = note {
+                println!("{note}");
+            }
+        }
         WatchMsg::Changed(path, contents) => {
             if let Some(snap) = history.record(&path, contents) {
                 let id = snap.id;

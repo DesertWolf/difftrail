@@ -2,7 +2,7 @@
 // Everything is private to this file unless marked `pub` ("public"), so we mark
 // the things main.rs needs to use.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Local};
@@ -42,12 +42,35 @@ pub struct Snapshot {
     pub time: DateTime<Local>,
 }
 
+// What session mode compares against.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BaselineSource {
+    // The files as they were on disk when Rewind started.
+    Start,
+    // The last git commit (HEAD). `head` is its short hash, e.g. "a1b2c3d".
+    Git { head: String },
+}
+
 pub struct History {
     pub snapshots: Vec<Snapshot>,
     // HashMap: a lookup table from key (file path) to value (its latest text).
     latest: HashMap<PathBuf, String>,
-    // The contents each file had at startup, kept so we can diff the first edit.
+
+    // Two different starting points, on purpose:
+    //
+    // `start` is what was ON DISK when Rewind launched. It is where every
+    // file's history begins: the first snapshot of a file is diffed against
+    // it (step and turn modes), and it decides whether a change is real.
+    start: HashMap<PathBuf, String>,
+    // `baseline` is what SESSION mode compares against: the HEAD commit in
+    // git mode, or a copy of `start` otherwise. The two differ exactly when
+    // you had uncommitted work at launch.
     baseline: HashMap<PathBuf, String>,
+    baseline_source: BaselineSource,
+    // Paths whose `start` and `baseline` differ: things already changed (or
+    // untracked, or deleted) before this session began. Worked out once, in
+    // `finish_baseline`.
+    launch_changes: Vec<PathBuf>,
 }
 
 impl History {
@@ -55,22 +78,70 @@ impl History {
         History {
             snapshots: Vec::new(),
             latest: HashMap::new(),
+            start: HashMap::new(),
             baseline: HashMap::new(),
+            baseline_source: BaselineSource::Start,
+            launch_changes: Vec::new(),
         }
     }
 
-    // Load a file's contents as the starting point WITHOUT making a snapshot.
+    // Record a file's on-disk contents at launch, WITHOUT making a snapshot.
     // Ownership: `contents: String` (no `&`) means the caller hands the String
     // over to us. We move it into the map; the caller can't use it afterwards.
-    pub fn set_baseline(&mut self, path: PathBuf, contents: String) {
+    pub fn set_start(&mut self, path: PathBuf, contents: String) {
         // Two maps need the text, so one copy is cloned and the original moved.
-        self.baseline.insert(path.clone(), contents.clone());
+        self.start.insert(path.clone(), contents.clone());
         self.latest.insert(path, contents);
     }
 
-    // The contents of a file at startup (None if it didn't exist).
+    // Record a file's contents in the git baseline (HEAD).
+    pub fn set_git_baseline(&mut self, path: PathBuf, contents: String) {
+        self.baseline.insert(path, contents);
+    }
+
+    // Call once everything has been loaded. In `Start` mode the baseline is
+    // simply a copy of `start`; in `Git` mode it keeps what was loaded from HEAD.
+    pub fn finish_baseline(&mut self, source: BaselineSource) {
+        self.launch_changes.clear();
+        match &source {
+            BaselineSource::Start => self.baseline = self.start.clone(),
+            BaselineSource::Git { .. } => {
+                // BTreeSet: sorted, no duplicates. Every path known to either
+                // side, kept if the two sides disagree. (`Option<&String>`
+                // compares fine: None == None, Some(a) == Some(b) if a == b.)
+                let mut paths: BTreeSet<&PathBuf> = self.start.keys().collect();
+                paths.extend(self.baseline.keys());
+                self.launch_changes = paths
+                    .into_iter()
+                    .filter(|p| self.start.get(*p) != self.baseline.get(*p))
+                    .cloned()
+                    .collect();
+            }
+        }
+        self.baseline_source = source;
+    }
+
+    // The contents of a file at launch (None if it didn't exist on disk).
+    pub fn start_of(&self, path: &Path) -> Option<&str> {
+        self.start.get(path).map(|s| s.as_str())
+    }
+
+    // The contents session mode compares against (None if it didn't exist).
     pub fn baseline_of(&self, path: &Path) -> Option<&str> {
         self.baseline.get(path).map(|s| s.as_str())
+    }
+
+    // Files that already differed from the baseline at launch, sorted.
+    pub fn launch_changes(&self) -> &[PathBuf] {
+        &self.launch_changes
+    }
+
+    // For the status bar: "start" or "HEAD a1b2c3d".
+    pub fn baseline_label(&self) -> String {
+        match &self.baseline_source {
+            BaselineSource::Start => "start".to_string(),
+            BaselineSource::Git { head } => format!("HEAD {head}"),
+        }
     }
 
     // ---- "as of" helpers, used by the timeline ----
@@ -103,12 +174,12 @@ impl History {
     }
 
     // The file's contents as of snapshot `id`: the newest snapshot of the path
-    // at or before `id`, or the startup baseline if it hasn't changed yet.
+    // at or before `id`, or what was on disk at launch if it hasn't changed yet.
     // `None` means the file did not exist at that point (new, or deleted).
     pub fn contents_at(&self, path: &Path, id: usize) -> Option<&str> {
         match self.latest_for(path, id) {
             Some(snap) => snap.contents.as_deref(),
-            None => self.baseline_of(path),
+            None => self.start_of(path),
         }
     }
 
@@ -139,7 +210,7 @@ impl History {
             // `as_deref` turns `&Option<String>` into `Option<&str>`.
             // (A Deleted snapshot has None, meaning "didn't exist".)
             Some(snap) => snap.contents.as_deref(),
-            None => self.baseline.get(&current.path).map(|s| s.as_str()),
+            None => self.start_of(&current.path),
         }
     }
 
@@ -227,7 +298,8 @@ mod tests {
     #[test]
     fn baseline_then_same_is_ignored_but_different_is_modified() {
         let mut h = History::new();
-        h.set_baseline(p("a.txt"), "one".into());
+        h.set_start(p("a.txt"), "one".into());
+        h.finish_baseline(BaselineSource::Start);
         assert!(h.record(&p("a.txt"), Some("one".into())).is_none());
         let snap = h.record(&p("a.txt"), Some("two".into())).unwrap();
         assert_eq!(snap.kind, ChangeKind::Modified);
@@ -236,7 +308,8 @@ mod tests {
     #[test]
     fn before_walks_back_through_edits() {
         let mut h = History::new();
-        h.set_baseline(p("a.txt"), "base".into());
+        h.set_start(p("a.txt"), "base".into());
+        h.finish_baseline(BaselineSource::Start);
         h.record(&p("a.txt"), Some("edit1".into())); // id 1
         h.record(&p("b.txt"), Some("other".into())); // id 2
         h.record(&p("a.txt"), Some("edit2".into())); // id 3
@@ -293,7 +366,8 @@ mod tests {
     #[test]
     fn contents_at_walks_baseline_edits_and_delete() {
         let mut h = History::new();
-        h.set_baseline(p("a.txt"), "base".into());
+        h.set_start(p("a.txt"), "base".into());
+        h.finish_baseline(BaselineSource::Start);
         h.record(&p("a.txt"), Some("v1".into())); // 1
         h.record(&p("b.txt"), Some("new".into())); // 2
         h.record(&p("a.txt"), None); // 3: deleted
@@ -306,6 +380,61 @@ mod tests {
         assert_eq!(h.contents_at(&p("b.txt"), 1), None); // not created yet
         assert_eq!(h.contents_at(&p("b.txt"), 2), Some("new"));
         assert_eq!(h.contents_at(&p("nope"), 4), None);
+    }
+
+    #[test]
+    fn start_mode_baseline_is_a_copy_of_start() {
+        let mut h = History::new();
+        h.set_start(p("a.txt"), "disk".into());
+        h.finish_baseline(BaselineSource::Start);
+        assert_eq!(h.baseline_of(&p("a.txt")), Some("disk"));
+        assert_eq!(h.start_of(&p("a.txt")), Some("disk"));
+        assert!(h.launch_changes().is_empty());
+        assert_eq!(h.baseline_label(), "start");
+    }
+
+    #[test]
+    fn git_baseline_and_start_are_kept_apart() {
+        let mut h = History::new();
+        // On disk at launch:        a edited, b deleted, c untracked, d same.
+        h.set_start(p("a.txt"), "edited".into());
+        h.set_start(p("c.txt"), "untracked".into());
+        h.set_start(p("d.txt"), "same".into());
+        // In HEAD:
+        h.set_git_baseline(p("a.txt"), "committed".into());
+        h.set_git_baseline(p("b.txt"), "was here".into());
+        h.set_git_baseline(p("d.txt"), "same".into());
+        h.finish_baseline(BaselineSource::Git {
+            head: "a1b2c3d".into(),
+        });
+
+        assert_eq!(h.baseline_label(), "HEAD a1b2c3d");
+        assert_eq!(h.launch_changes(), [p("a.txt"), p("b.txt"), p("c.txt")]);
+        // Session mode compares with HEAD...
+        assert_eq!(h.baseline_of(&p("a.txt")), Some("committed"));
+        assert_eq!(h.baseline_of(&p("c.txt")), None);
+        // ...while history starts from the disk: the first edit of a.txt is
+        // diffed against "edited", and a file's contents "as of" nothing yet
+        // is what was on disk.
+        assert_eq!(h.start_of(&p("a.txt")), Some("edited"));
+        assert_eq!(h.start_of(&p("b.txt")), None);
+        h.record(&p("a.txt"), Some("edited more".into()));
+        assert_eq!(h.before(1), Some("edited"));
+        assert_eq!(h.contents_at(&p("a.txt"), 0), Some("edited"));
+        assert_eq!(h.contents_at(&p("b.txt"), 1), None); // deleted from disk
+        // Same as on disk at launch: not a change.
+        assert!(h.record(&p("d.txt"), Some("same".into())).is_none());
+    }
+
+    #[test]
+    fn finishing_again_replaces_a_partly_loaded_git_baseline() {
+        let mut h = History::new();
+        h.set_start(p("a.txt"), "disk".into());
+        h.set_git_baseline(p("a.txt"), "half loaded".into());
+        // Loading git failed part way: fall back to the start baseline.
+        h.finish_baseline(BaselineSource::Start);
+        assert_eq!(h.baseline_of(&p("a.txt")), Some("disk"));
+        assert!(h.launch_changes().is_empty());
     }
 
     #[test]

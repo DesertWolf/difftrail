@@ -21,7 +21,9 @@ use std::time::{Duration, Instant};
 use notify::{RecursiveMode, Watcher};
 
 use crate::debuglog;
+use crate::git::{Baseline, Repo};
 use crate::rules::{self, Rules};
+use crate::snapshot::BaselineSource;
 
 const MAX_FILE_SIZE: u64 = 1024 * 1024; // 1 MB
 const QUIET_PERIOD: Duration = Duration::from_millis(150);
@@ -32,8 +34,17 @@ const TICK: Duration = Duration::from_millis(50);
 // (PathBuf, String): sending moves it across the channel, with no copying.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WatchMsg {
+    // A file as it was on disk when Rewind started.
+    StartFile(PathBuf, String),
+    // A file as it was in the git baseline (HEAD). Only sent in git mode.
     BaselineFile(PathBuf, String),
-    BaselineDone(usize),
+    // Everything is loaded. `files` counts the start files; `note` explains a
+    // fallback (e.g. git wasn't found) for the status bar.
+    BaselineDone {
+        files: usize,
+        source: BaselineSource,
+        note: Option<String>,
+    },
     // The file as it is now: `None` means it no longer exists.
     Changed(PathBuf, Option<String>),
     // A binary or too-large file (sent once per path).
@@ -45,8 +56,13 @@ impl WatchMsg {
     // A short one-line description for the debug log (no file contents).
     pub fn describe(&self) -> String {
         match self {
+            WatchMsg::StartFile(..) => "start file".to_string(),
             WatchMsg::BaselineFile(..) => "baseline file".to_string(),
-            WatchMsg::BaselineDone(n) => format!("baseline done: {n} files"),
+            WatchMsg::BaselineDone {
+                files,
+                source,
+                note,
+            } => format!("baseline done: {files} files, {source:?}, note {note:?}"),
             WatchMsg::Changed(p, Some(t)) => format!("changed {} ({} bytes)", p.display(), t.len()),
             WatchMsg::Changed(p, None) => format!("gone {}", p.display()),
             WatchMsg::Skipped(p) => format!("skipped {}", p.display()),
@@ -65,6 +81,7 @@ impl WatchMsg {
 pub fn spawn(
     root: PathBuf,
     stop: Arc<AtomicBool>,
+    baseline: Baseline,
 ) -> io::Result<(Receiver<WatchMsg>, JoinHandle<()>)> {
     // A channel is a one-way pipe: `tx` (Sender) goes to the worker, `rx`
     // (Receiver) stays with the caller.
@@ -79,7 +96,8 @@ pub fn spawn(
             // `catch_unwind` turns a panic inside the worker into a value, so
             // a bug here shows up as a status-bar error instead of killing
             // the thread silently (or, worse, the whole screen).
-            let outcome = panic::catch_unwind(AssertUnwindSafe(|| run(&root, &stop, &tx)));
+            let outcome =
+                panic::catch_unwind(AssertUnwindSafe(|| run(&root, &stop, &tx, baseline)));
             let problem = match outcome {
                 Ok(Ok(())) => return,
                 Ok(Err(e)) => e.to_string(),
@@ -103,7 +121,12 @@ fn panic_text(payload: &(dyn std::any::Any + Send)) -> String {
 
 type BoxError = Box<dyn std::error::Error>;
 
-fn run(root: &Path, stop: &AtomicBool, tx: &Sender<WatchMsg>) -> Result<(), BoxError> {
+fn run(
+    root: &Path,
+    stop: &AtomicBool,
+    tx: &Sender<WatchMsg>,
+    baseline: Baseline,
+) -> Result<(), BoxError> {
     // notify gets its own channel; we read from it here and debounce.
     let (ev_tx, ev_rx) = mpsc::channel();
     let mut watcher = notify::recommended_watcher(ev_tx)?;
@@ -113,8 +136,18 @@ fn run(root: &Path, stop: &AtomicBool, tx: &Sender<WatchMsg>) -> Result<(), BoxE
     watcher.watch(root, RecursiveMode::Recursive)?;
 
     let mut warned: HashSet<PathBuf> = HashSet::new();
-    let count = baseline(root, tx, &mut warned, stop)?;
-    tx.send(WatchMsg::BaselineDone(count))?;
+    let files = start_files(root, tx, &mut warned, stop)?;
+
+    // Then, in git mode, what HEAD had. Either way we say when we're done.
+    let (source, note) = match baseline {
+        Baseline::Start { note } => (BaselineSource::Start, note),
+        Baseline::Git(repo) => load_git_baseline(root, &repo, tx, stop),
+    };
+    tx.send(WatchMsg::BaselineDone {
+        files,
+        source,
+        note,
+    })?;
 
     let mut debounce = Debounce::new(root);
     // `Ordering::Relaxed` is the simplest memory ordering; fine for a flag.
@@ -197,9 +230,50 @@ fn read_file(path: &Path) -> io::Result<ReadResult> {
     }
 }
 
+// Load the files of the git baseline (HEAD) and send them as BaselineFile
+// messages. If anything goes wrong we fall back to the start baseline, with a
+// note for the status bar, rather than failing.
+fn load_git_baseline(
+    root: &Path,
+    repo: &Repo,
+    tx: &Sender<WatchMsg>,
+    stop: &AtomicBool,
+) -> (BaselineSource, Option<String>) {
+    debuglog::write(format!(
+        "git baseline: repo {}, HEAD {}, watching {}",
+        repo.toplevel.display(),
+        repo.head,
+        root.display()
+    ));
+    // Files Rewind ignores (.gitignore, temp names...) must be left out of
+    // HEAD too, or they would look like "deleted from disk".
+    let mut rules = Rules::new(root, true);
+    let result = repo.load_head(
+        root,
+        |rel| rules.is_ignored(rel),
+        stop,
+        |path, text| tx.send(WatchMsg::BaselineFile(path, text)).is_ok(),
+    );
+    match result {
+        Ok(n) => {
+            debuglog::write(format!("git baseline: {n} files from HEAD"));
+            (
+                BaselineSource::Git {
+                    head: repo.head.clone(),
+                },
+                None,
+            )
+        }
+        Err(e) => (
+            BaselineSource::Start,
+            Some(format!("git baseline failed ({e}): using start baseline")),
+        ),
+    }
+}
+
 // Walk the project (honouring .gitignore and friends) and send every text
-// file as a BaselineFile message. Returns how many were sent.
-fn baseline(
+// file as a StartFile message. Returns how many were sent.
+fn start_files(
     root: &Path,
     tx: &Sender<WatchMsg>,
     warned: &mut HashSet<PathBuf>,
@@ -216,20 +290,20 @@ fn baseline(
         }
         // A path we can't make relative to the root is odd: note it, skip it.
         let Ok(rel) = path.strip_prefix(root) else {
-            debuglog::write(format!("baseline: odd path skipped: {}", path.display()));
+            debuglog::write(format!("start: odd path skipped: {}", path.display()));
             return;
         };
         let msg = match read_file(&path) {
             Ok(ReadResult::Text(text)) => {
                 count += 1;
-                WatchMsg::BaselineFile(rel.to_path_buf(), text)
+                WatchMsg::StartFile(rel.to_path_buf(), text)
             }
             Ok(ReadResult::TooBigOrBinary) if warned.insert(rel.to_path_buf()) => {
                 WatchMsg::Skipped(rel.to_path_buf())
             }
             Ok(_) => return,
             Err(e) => {
-                debuglog::write(format!("baseline: cannot read {}: {e}", path.display()));
+                debuglog::write(format!("start: cannot read {}: {e}", path.display()));
                 return;
             }
         };
@@ -325,14 +399,23 @@ mod tests {
         let root = dir.canonicalize().unwrap();
 
         let stop = Arc::new(AtomicBool::new(false));
-        let (rx, handle) = spawn(root.clone(), Arc::clone(&stop)).unwrap();
+        let (rx, handle) = spawn(
+            root.clone(),
+            Arc::clone(&stop),
+            Baseline::Start { note: None },
+        )
+        .unwrap();
 
         let msgs = collect(&rx, |m| {
-            m.iter().any(|x| matches!(x, WatchMsg::BaselineDone(_)))
+            m.iter().any(|x| matches!(x, WatchMsg::BaselineDone { .. }))
         });
-        assert!(msgs.contains(&WatchMsg::BaselineFile("old.txt".into(), "old\n".into())));
+        assert!(msgs.contains(&WatchMsg::StartFile("old.txt".into(), "old\n".into())));
         assert!(msgs.contains(&WatchMsg::Skipped("bin.dat".into())));
-        assert!(msgs.contains(&WatchMsg::BaselineDone(1)));
+        assert!(msgs.contains(&WatchMsg::BaselineDone {
+            files: 1,
+            source: BaselineSource::Start,
+            note: None
+        }));
 
         fs::write(root.join("new.txt"), "hi\n").unwrap();
         fs::write(root.join(".git/ignored"), "x").unwrap();
@@ -353,6 +436,205 @@ mod tests {
             thread::sleep(Duration::from_millis(10));
         }
         assert!(handle.is_finished(), "worker did not stop");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // ---- git baseline, end to end: real worker, real temp repositories ----
+
+    use crate::app::{App, CompareMode};
+    use crate::git::Git;
+    use crate::git::tests::{git, need_git, repo_with_files};
+    use crate::snapshot::ChangeKind;
+
+    // Run the worker with a git baseline on `root`, feed every message up to
+    // BaselineDone into an App, and return it (worker still running).
+    fn app_after_baseline(
+        root: &Path,
+        baseline: Baseline,
+    ) -> (App, Receiver<WatchMsg>, Arc<AtomicBool>, JoinHandle<()>) {
+        let stop = Arc::new(AtomicBool::new(false));
+        let (rx, handle) = spawn(root.to_path_buf(), Arc::clone(&stop), baseline).unwrap();
+        let mut app = App::loading(root.to_path_buf());
+        let end = Instant::now() + Duration::from_secs(10);
+        while !app.baseline_done && Instant::now() < end {
+            if let Ok(msg) = rx.recv_timeout(Duration::from_millis(100)) {
+                app.apply(msg);
+            }
+        }
+        assert!(app.baseline_done, "baseline never finished");
+        (app, rx, stop, handle)
+    }
+
+    fn stop_worker(stop: Arc<AtomicBool>, handle: JoinHandle<()>) {
+        stop.store(true, Ordering::Relaxed);
+        let _ = handle.join();
+    }
+
+    fn rows(app: &App) -> Vec<(String, usize, usize, bool)> {
+        app.files()
+            .iter()
+            .map(|f| {
+                (
+                    f.path.display().to_string(),
+                    f.added,
+                    f.removed,
+                    f.pre_existing,
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn git_baseline_finds_modified_deleted_and_untracked_files_at_launch() {
+        need_git!();
+        let dir = repo_with_files(
+            "e2e",
+            &[
+                (".gitignore", "ignored.log\n"),
+                ("a.txt", "committed\n"),
+                ("b.txt", "tracked, then deleted\n"),
+                ("my file.txt", "with spaces\n"),
+                ("same.txt", "unchanged\n"),
+                ("sub/c.txt", "nested\n"),
+            ],
+        );
+        // The state at launch: uncommitted work.
+        fs::write(dir.join("a.txt"), "edited before launch\n").unwrap(); // modified
+        fs::remove_file(dir.join("b.txt")).unwrap(); // deleted from disk
+        fs::write(dir.join("my file.txt"), "with spaces\nand an edit\n").unwrap();
+        fs::write(dir.join("new.txt"), "brand new\n").unwrap(); // untracked
+        fs::write(dir.join("ignored.log"), "noise\n").unwrap(); // untracked + ignored
+
+        let repo = Git::system().discover(&dir).unwrap();
+        let head = repo.head.clone();
+        let (mut app, _rx, stop, handle) = app_after_baseline(&dir, Baseline::Git(repo));
+
+        assert_eq!(app.history.baseline_label(), format!("HEAD {head}"));
+        assert!(app.notice.is_none());
+        assert!(app.history.snapshots.is_empty());
+
+        // Session mode lists exactly the pre-existing changes, with totals
+        // against HEAD, before a single snapshot exists.
+        app.mode = CompareMode::Session;
+        assert_eq!(
+            rows(&app),
+            [
+                ("a.txt".to_string(), 1, 1, true),
+                ("b.txt".to_string(), 0, 1, true),
+                ("my file.txt".to_string(), 1, 0, true),
+                ("new.txt".to_string(), 1, 0, true),
+            ]
+        );
+        let kind_of = |app: &mut App, name: &str| {
+            let i = rows(app).iter().position(|r| r.0 == name).unwrap();
+            app.selected = i;
+            app.current_diff().unwrap().kind
+        };
+        assert_eq!(kind_of(&mut app, "a.txt"), ChangeKind::Modified);
+        assert_eq!(kind_of(&mut app, "b.txt"), ChangeKind::Deleted);
+        assert_eq!(kind_of(&mut app, "new.txt"), ChangeKind::Created); // untracked
+        assert_eq!(kind_of(&mut app, "my file.txt"), ChangeKind::Modified);
+
+        // Step mode is unchanged: nothing has happened yet.
+        app.mode = CompareMode::Step;
+        assert!(app.files().is_empty());
+
+        // Now the "AI" edits a.txt again: it gets a snapshot (diffed against
+        // the launch state, not HEAD) and loses its pre-existing marker.
+        fs::write(dir.join("a.txt"), "edited before launch\nand now again\n").unwrap();
+        let end = Instant::now() + Duration::from_secs(5);
+        while app.history.snapshots.is_empty() && Instant::now() < end {
+            if let Ok(msg) = _rx.recv_timeout(Duration::from_millis(100)) {
+                app.apply(msg);
+            }
+        }
+        assert_eq!(app.history.snapshots.len(), 1);
+        app.selected = 0;
+        assert_eq!(app.current_diff().unwrap().diff.added, 1); // step: one new line
+        app.mode = CompareMode::Session;
+        let r = rows(&app);
+        assert_eq!(r[0], ("a.txt".to_string(), 2, 1, false)); // vs HEAD: +2 -1
+        assert!(r[1..].iter().all(|row| row.3)); // the rest still pre-existing
+
+        stop_worker(stop, handle);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_watched_subfolder_only_sees_its_own_files() {
+        need_git!();
+        let dir = repo_with_files(
+            "e2e-sub",
+            &[
+                ("top.txt", "top\n"),
+                ("sub/a.txt", "a\n"),
+                ("sub/deep/b.txt", "b\n"),
+            ],
+        );
+        let sub = dir.join("sub");
+        fs::write(sub.join("a.txt"), "a, edited\n").unwrap();
+        fs::write(
+            dir.join("top.txt"),
+            "top, edited (outside the watch root)\n",
+        )
+        .unwrap();
+        fs::write(sub.join("deep/untracked.txt"), "u\n").unwrap();
+
+        let repo = Git::system().discover(&sub).unwrap();
+        let (mut app, _rx, stop, handle) = app_after_baseline(&sub, Baseline::Git(repo));
+        app.mode = CompareMode::Session;
+        let names: Vec<String> = rows(&app).into_iter().map(|r| r.0).collect();
+        // Paths are relative to the watched folder; top.txt is not here.
+        assert_eq!(names, ["a.txt", "deep/untracked.txt"]);
+        stop_worker(stop, handle);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn files_rewind_ignores_are_not_reported_as_deleted() {
+        need_git!();
+        // `build/out.txt` is tracked, but the project's .gitignore ignores
+        // build/, so Rewind never sees it on disk: it must not show up as
+        // "deleted" just because HEAD has it.
+        let dir = repo_with_files(
+            "e2e-ignored",
+            &[
+                ("keep.txt", "k\n"),
+                ("scratch.tmp", "t\n"),
+                ("x.swp", "s\n"),
+            ],
+        );
+        fs::write(dir.join(".gitignore"), "build/\n").unwrap();
+        fs::create_dir_all(dir.join("build")).unwrap();
+        fs::write(dir.join("build/out.txt"), "o\n").unwrap();
+        git(&dir, &["add", "-f", "-A"]);
+        git(&dir, &["commit", "-q", "-m", "tracked ignored files"]);
+        // The temp-named files stay on disk; Rewind skips them on both sides.
+
+        let repo = Git::system().discover(&dir).unwrap();
+        let (mut app, _rx, stop, handle) = app_after_baseline(&dir, Baseline::Git(repo));
+        app.mode = CompareMode::Session;
+        assert_eq!(rows(&app), Vec::<(String, usize, usize, bool)>::new());
+        stop_worker(stop, handle);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_start_baseline_note_reaches_the_app() {
+        let dir = std::env::temp_dir().join(format!("rewind-note-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("a.txt"), "a\n").unwrap();
+        let root = dir.canonicalize().unwrap();
+        let (app, _rx, stop, handle) = app_after_baseline(
+            &root,
+            Baseline::Start {
+                note: Some("no commits yet: using start baseline".into()),
+            },
+        );
+        assert_eq!(app.history.baseline_label(), "start");
+        assert!(app.notice.as_ref().unwrap().text.contains("no commits yet"));
+        assert!(app.history.launch_changes().is_empty());
+        stop_worker(stop, handle);
         let _ = fs::remove_dir_all(&dir);
     }
 }
