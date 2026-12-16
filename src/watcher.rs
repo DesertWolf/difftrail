@@ -20,9 +20,9 @@ use std::time::{Duration, Instant};
 
 use notify::{RecursiveMode, Watcher};
 
-// Folders we never report. A `const` is a value fixed at compile time;
-// `&[&str]` means "a borrowed list of string slices".
-const IGNORED: &[&str] = &[".git", "target", "node_modules"];
+use crate::debuglog;
+use crate::rules::{self, Rules};
+
 const MAX_FILE_SIZE: u64 = 1024 * 1024; // 1 MB
 const QUIET_PERIOD: Duration = Duration::from_millis(150);
 // How often the worker wakes up to check the stop flag.
@@ -113,15 +113,14 @@ fn run(root: &Path, stop: &AtomicBool, tx: &Sender<WatchMsg>) -> Result<(), BoxE
     watcher.watch(root, RecursiveMode::Recursive)?;
 
     let mut warned: HashSet<PathBuf> = HashSet::new();
-    let mut count = 0;
-    baseline(root, root, tx, &mut warned, &mut count, stop)?;
+    let count = baseline(root, tx, &mut warned, stop)?;
     tx.send(WatchMsg::BaselineDone(count))?;
 
-    let mut debounce = Debounce::new();
+    let mut debounce = Debounce::new(root);
     // `Ordering::Relaxed` is the simplest memory ordering; fine for a flag.
     while !stop.load(Ordering::Relaxed) {
         match ev_rx.recv_timeout(TICK) {
-            Ok(Ok(event)) => debounce.add(&event, root),
+            Ok(Ok(event)) => debounce.add(&event),
             Ok(Err(e)) => tx.send(WatchMsg::Error(e.to_string()))?,
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => break,
@@ -161,8 +160,12 @@ fn read_and_send(
             }
             WatchMsg::Skipped(rel)
         }
-        // Unreadable (permissions, ...): skip it quietly.
-        Err(_) => return Ok(()),
+        // Unreadable (permissions, a path that makes no sense, ...): skip it,
+        // and leave a note in the debug log.
+        Err(e) => {
+            debuglog::write(format!("cannot read {}: {e}", rel.display()));
+            return Ok(());
+        }
     };
     // If the receiver is gone the program is shutting down; `?` ends the thread.
     tx.send(msg)?;
@@ -194,84 +197,87 @@ fn read_file(path: &Path) -> io::Result<ReadResult> {
     }
 }
 
-// Walk `dir` (recursively, by calling itself) and send every text file as a
-// BaselineFile message.
+// Walk the project (honouring .gitignore and friends) and send every text
+// file as a BaselineFile message. Returns how many were sent.
 fn baseline(
     root: &Path,
-    dir: &Path,
     tx: &Sender<WatchMsg>,
     warned: &mut HashSet<PathBuf>,
-    count: &mut usize,
     stop: &AtomicBool,
-) -> Result<(), BoxError> {
-    let entries = match fs::read_dir(dir) {
-        Ok(entries) => entries,
-        Err(e) => {
-            // One unreadable folder shouldn't stop everything: report, go on.
-            tx.send(WatchMsg::Error(format!("{}: {e}", dir.display())))?;
-            return Ok(());
+) -> Result<usize, BoxError> {
+    let mut count = 0;
+    // The walker calls our closure for each file, so we can't use `?` inside
+    // it. We remember a send failure (the receiver is gone, meaning
+    // shutdown) and report it afterwards.
+    let mut send_failed = false;
+    rules::walk_files(root, |path| {
+        if send_failed || stop.load(Ordering::Relaxed) {
+            return;
         }
-    };
-    for entry in entries {
-        if stop.load(Ordering::Relaxed) {
-            return Ok(());
-        }
-        let path = entry?.path();
-        let rel = path.strip_prefix(root).unwrap_or(&path);
-        if is_ignored(rel) {
-            continue;
-        }
-        // Don't follow symlinks, so we can't loop forever.
-        let file_type = fs::symlink_metadata(&path)?.file_type();
-        if file_type.is_dir() {
-            baseline(root, &path, tx, warned, count, stop)?;
-        } else if file_type.is_file() {
-            match read_file(&path) {
-                Ok(ReadResult::Text(text)) => {
-                    tx.send(WatchMsg::BaselineFile(rel.to_path_buf(), text))?;
-                    *count += 1;
-                }
-                Ok(ReadResult::TooBigOrBinary) if warned.insert(rel.to_path_buf()) => {
-                    tx.send(WatchMsg::Skipped(rel.to_path_buf()))?;
-                }
-                _ => {}
+        // A path we can't make relative to the root is odd: note it, skip it.
+        let Ok(rel) = path.strip_prefix(root) else {
+            debuglog::write(format!("baseline: odd path skipped: {}", path.display()));
+            return;
+        };
+        let msg = match read_file(&path) {
+            Ok(ReadResult::Text(text)) => {
+                count += 1;
+                WatchMsg::BaselineFile(rel.to_path_buf(), text)
             }
-        }
+            Ok(ReadResult::TooBigOrBinary) if warned.insert(rel.to_path_buf()) => {
+                WatchMsg::Skipped(rel.to_path_buf())
+            }
+            Ok(_) => return,
+            Err(e) => {
+                debuglog::write(format!("baseline: cannot read {}: {e}", path.display()));
+                return;
+            }
+        };
+        send_failed = tx.send(msg).is_err();
+    });
+    if send_failed {
+        return Err("receiver closed".into());
     }
-    Ok(())
-}
-
-// True if any folder/file name in the path is in the ignore list.
-fn is_ignored(rel: &Path) -> bool {
-    rel.components()
-        .any(|c| IGNORED.iter().any(|name| c.as_os_str() == *name))
+    Ok(count)
 }
 
 // Collects changed paths until things have been quiet for QUIET_PERIOD.
 // A set holds each path once, so a file touched 10 times is read once.
 // BTreeSet keeps the paths sorted, so message order is stable.
 struct Debounce {
+    root: PathBuf,
+    rules: Rules,
     pending: BTreeSet<PathBuf>,
     last_event: Instant,
 }
 
 impl Debounce {
-    fn new() -> Self {
+    fn new(root: &Path) -> Self {
         Debounce {
+            root: root.to_path_buf(),
+            rules: Rules::new(root),
             pending: BTreeSet::new(),
             last_event: Instant::now(),
         }
     }
 
-    // Note the (non-ignored) paths of one notify event, relative to `root`.
-    fn add(&mut self, event: &notify::Event, root: &Path) {
+    // Note the paths of one notify event that we care about.
+    fn add(&mut self, event: &notify::Event) {
         for path in &event.paths {
-            if let Ok(rel) = path.strip_prefix(root)
-                && !is_ignored(rel)
-            {
-                self.pending.insert(rel.to_path_buf());
-                self.last_event = Instant::now();
+            // A path outside the root (odd symlink, renamed parent): note it
+            // in the debug log and move on. Never panic on a strange path.
+            let Ok(rel) = path.strip_prefix(&self.root) else {
+                debuglog::write(format!(
+                    "event path outside root skipped: {}",
+                    path.display()
+                ));
+                continue;
+            };
+            if rel.as_os_str().is_empty() || self.rules.is_ignored(rel) {
+                continue;
             }
+            self.pending.insert(rel.to_path_buf());
+            self.last_event = Instant::now();
         }
     }
 
@@ -289,14 +295,6 @@ impl Debounce {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn ignores_git_target_and_node_modules() {
-        assert!(is_ignored(Path::new(".git/HEAD")));
-        assert!(is_ignored(Path::new("a/node_modules/x.js")));
-        assert!(is_ignored(Path::new("target/debug/rewind")));
-        assert!(!is_ignored(Path::new("src/main.rs")));
-    }
 
     // Collect messages until `done` says stop or 5 seconds pass.
     fn collect(rx: &Receiver<WatchMsg>, done: impl Fn(&[WatchMsg]) -> bool) -> Vec<WatchMsg> {

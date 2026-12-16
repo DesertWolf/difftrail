@@ -15,6 +15,16 @@ const JUMP: usize = 10;
 // How long a notice stays in the status bar.
 const NOTICE_TTL: Duration = Duration::from_secs(5);
 
+// What the diff pane compares.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompareMode {
+    // This snapshot against the one before it (what just changed).
+    Step,
+    // The file as of the playhead against its baseline (everything this
+    // session changed).
+    Session,
+}
+
 pub struct App {
     pub history: History,
     // Where we are in time: an index into `history.snapshots` (0 = oldest).
@@ -28,6 +38,10 @@ pub struct App {
     pub root: PathBuf,
     // Live mode: the playhead follows every new snapshot.
     pub live: bool,
+    pub mode: CompareMode,
+    pub show_help: bool,
+    // On narrow terminals the file list is hidden; Tab shows it on top of the diff.
+    pub show_files: bool,
     // Baseline loading progress, for the empty diff pane.
     pub baseline_done: bool,
     pub baseline_files: usize,
@@ -55,6 +69,7 @@ pub struct CurrentDiff {
     pub path: PathBuf,
     pub id: usize,
     pub kind: ChangeKind,
+    pub mode: CompareMode,
     pub diff: FileDiff,
 }
 
@@ -70,6 +85,9 @@ impl App {
             should_quit: false,
             root,
             live: true,
+            mode: CompareMode::Step,
+            show_help: false,
+            show_files: false,
             baseline_done: true,
             baseline_files: 0,
             notice: None,
@@ -206,14 +224,21 @@ impl App {
         let files = self.history.files_at(p);
         let path = *files.get(self.selected)?;
         let snap = self.history.latest_for(path, p)?;
-        let diff = diff_text(
-            self.history.before(snap.id).unwrap_or(""),
-            snap.contents.as_deref().unwrap_or(""),
-        );
+        // `Step` compares with what came just before this snapshot;
+        // `Session` compares the file as of the playhead with its baseline.
+        let (old, new) = match self.mode {
+            CompareMode::Step => (self.history.before(snap.id), snap.contents.as_deref()),
+            CompareMode::Session => (
+                self.history.baseline_of(path),
+                self.history.contents_at(path, p),
+            ),
+        };
+        let diff = diff_text(old.unwrap_or(""), new.unwrap_or(""));
         Some(CurrentDiff {
             path: path.to_path_buf(),
             id: snap.id,
             kind: snap.kind,
+            mode: self.mode,
             diff,
         })
     }
@@ -223,9 +248,24 @@ impl App {
     pub fn handle_key(&mut self, key: KeyEvent) {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+        // While the help popup is open, any key just closes it
+        // (Ctrl+C still quits).
+        if self.show_help {
+            self.show_help = false;
+            if matches!(key.code, KeyCode::Char('c') if ctrl) {
+                self.quit();
+            }
+            return;
+        }
         match key.code {
             KeyCode::Char('c') if ctrl => self.quit(),
-            KeyCode::Char('q') | KeyCode::Esc => self.quit(),
+            KeyCode::Char('q') => self.quit(),
+            // Esc closes the file-list overlay first; only then does it quit.
+            KeyCode::Esc if self.show_files => self.show_files = false,
+            KeyCode::Esc => self.quit(),
+            KeyCode::Char('?') => self.show_help = true,
+            KeyCode::Tab => self.show_files = !self.show_files,
+            KeyCode::Char('v') => self.toggle_mode(),
             KeyCode::Down => self.select_next(),
             KeyCode::Up => self.select_prev(),
             KeyCode::Left if shift => self.playhead_back(JUMP),
@@ -246,6 +286,14 @@ impl App {
 
     pub fn quit(&mut self) {
         self.should_quit = true;
+    }
+
+    pub fn toggle_mode(&mut self) {
+        self.mode = match self.mode {
+            CompareMode::Step => CompareMode::Session,
+            CompareMode::Session => CompareMode::Step,
+        };
+        self.scroll = 0; // a different diff: start at its top
     }
 
     pub fn select_next(&mut self) {
@@ -599,5 +647,80 @@ mod tests {
         app.notice.as_mut().unwrap().since = past;
         assert!(app.tick());
         assert!(app.notice.is_none());
+    }
+
+    #[test]
+    fn v_toggles_between_step_and_session_diffs() {
+        let mut h = History::new();
+        h.set_baseline(PathBuf::from("a.txt"), "1\n2\n3\n".into());
+        h.record(Path::new("a.txt"), Some("1\nTWO\n3\n".into())); // #1
+        h.record(Path::new("a.txt"), Some("1\nTWO\nTHREE\n".into())); // #2
+        let mut app = App::new(PathBuf::from("/proj"), h);
+
+        // Step: only what snapshot #2 changed.
+        let step = app.current_diff().unwrap();
+        assert_eq!(step.mode, CompareMode::Step);
+        assert_eq!((step.diff.added, step.diff.removed), (1, 1));
+
+        app.scroll = 2;
+        app.handle_key(key(KeyCode::Char('v')));
+        assert_eq!((app.mode, app.scroll), (CompareMode::Session, 0));
+        // Session: both edits against the baseline.
+        let session = app.current_diff().unwrap();
+        assert_eq!((session.diff.added, session.diff.removed), (2, 2));
+        assert_eq!(session.id, 2);
+
+        // Session mode follows the playhead: as of #1 only one line differs.
+        app.set_playhead(0);
+        let session = app.current_diff().unwrap();
+        assert_eq!((session.diff.added, session.diff.removed), (1, 1));
+
+        app.handle_key(key(KeyCode::Char('v')));
+        assert_eq!(app.mode, CompareMode::Step);
+    }
+
+    #[test]
+    fn session_mode_for_created_and_deleted_files() {
+        let mut h = History::new();
+        h.set_baseline(PathBuf::from("old.txt"), "a\nb\n".into());
+        h.record(Path::new("new.txt"), Some("x\n".into())); // #1
+        h.record(Path::new("old.txt"), None); // #2
+        let mut app = App::new(PathBuf::from("/proj"), h);
+        app.handle_key(key(KeyCode::Char('v')));
+        let d = app.current_diff().unwrap(); // old.txt deleted
+        assert_eq!((d.diff.added, d.diff.removed), (0, 2));
+        app.select_next(); // new.txt: created this session
+        let d = app.current_diff().unwrap();
+        assert_eq!((d.diff.added, d.diff.removed), (1, 0));
+    }
+
+    #[test]
+    fn help_opens_with_question_mark_and_any_key_closes_it() {
+        let mut app = app_with_files();
+        app.handle_key(key(KeyCode::Char('?')));
+        assert!(app.show_help);
+        // `q` closes the popup but does not quit, and does nothing else.
+        let before = (app.selected, app.playhead);
+        app.handle_key(key(KeyCode::Char('q')));
+        assert!(!app.show_help && !app.should_quit);
+        app.handle_key(key(KeyCode::Char('?')));
+        app.handle_key(key(KeyCode::Down)); // a movement key is swallowed too
+        assert!(!app.show_help);
+        assert_eq!((app.selected, app.playhead), before);
+        // Ctrl+C still quits from the popup.
+        app.handle_key(key(KeyCode::Char('?')));
+        app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        assert!(app.should_quit);
+    }
+
+    #[test]
+    fn tab_toggles_file_overlay_and_esc_closes_it_before_quitting() {
+        let mut app = app_with_files();
+        app.handle_key(key(KeyCode::Tab));
+        assert!(app.show_files);
+        app.handle_key(key(KeyCode::Esc));
+        assert!(!app.show_files && !app.should_quit);
+        app.handle_key(key(KeyCode::Esc));
+        assert!(app.should_quit);
     }
 }

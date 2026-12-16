@@ -3,14 +3,20 @@
 // what the screen should look like right now. Because it only needs to read,
 // it takes `&App` (a shared borrow). Only app.rs and main.rs hold `&mut App`,
 // so it's impossible for drawing to change state by accident.
+//
+// Glyph rule: only single-width characters. No emoji (they are drawn two
+// cells wide in many terminals, which shifts everything after them). The
+// non-ASCII characters we use are listed in `tests::only_single_width_glyphs`.
+
+use std::path::Path;
 
 use ratatui::Frame;
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, List, ListItem, ListState, Paragraph};
+use ratatui::widgets::{Block, Clear, List, ListItem, ListState, Paragraph};
 
-use crate::app::{App, FileEntry};
+use crate::app::{App, CompareMode, FileEntry};
 use crate::diff::{DiffLine, LineKind, hunk_header};
 use crate::snapshot::ChangeKind;
 use crate::timeline::timeline_ticks;
@@ -20,6 +26,31 @@ const YELLOW: Style = Style::new().fg(Color::Yellow);
 const RED: Style = Style::new().fg(Color::Red);
 const CYAN: Style = Style::new().fg(Color::Cyan);
 const DIM: Style = Style::new().add_modifier(Modifier::DIM);
+
+// Breakpoints: how wide the terminal must be for each layout.
+const WIDE_MIN: u16 = 100; // file list takes 30% of the width
+const MEDIUM_MIN: u16 = 70; // file list is a fixed 24 columns
+const MEDIUM_LIST_WIDTH: u16 = 24;
+const OVERLAY_WIDTH: u16 = 32;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LayoutMode {
+    Wide,   // file list 30% | diff 70%
+    Medium, // file list 24 columns | diff
+    Narrow, // diff only; Tab shows the file list on top of it
+}
+
+// The layout is chosen from the terminal's width alone. Because we redraw the
+// whole screen every frame, a resize just means the next frame picks again.
+pub fn layout_mode(width: u16) -> LayoutMode {
+    if width >= WIDE_MIN {
+        LayoutMode::Wide
+    } else if width >= MEDIUM_MIN {
+        LayoutMode::Medium
+    } else {
+        LayoutMode::Narrow
+    }
+}
 
 pub fn draw(frame: &mut Frame, app: &App) {
     // A Layout cuts a Rect (a rectangle of screen) into pieces using
@@ -31,17 +62,39 @@ pub fn draw(frame: &mut Frame, app: &App) {
         Constraint::Length(1),
     ])
     .areas(frame.area());
-    let [left, right] =
-        Layout::horizontal([Constraint::Percentage(30), Constraint::Percentage(70)]).areas(main);
 
+    let mode = layout_mode(frame.area().width);
     let files = app.files();
-    draw_file_list(frame, left, app, &files);
-    draw_diff(frame, right, app);
+    match mode {
+        LayoutMode::Wide | LayoutMode::Medium => {
+            let widths = if mode == LayoutMode::Wide {
+                [Constraint::Percentage(30), Constraint::Percentage(70)]
+            } else {
+                [Constraint::Length(MEDIUM_LIST_WIDTH), Constraint::Min(0)]
+            };
+            let [left, right] = Layout::horizontal(widths).areas(main);
+            draw_file_list(frame, left, app, &files);
+            draw_diff(frame, right, app);
+        }
+        LayoutMode::Narrow => {
+            draw_diff(frame, main, app);
+            if app.show_files {
+                // An overlay: clear a strip on the left, then draw the list
+                // in it. Widgets drawn later paint over earlier ones.
+                let strip = Rect::new(main.x, main.y, OVERLAY_WIDTH.min(main.width), main.height);
+                frame.render_widget(Clear, strip);
+                draw_file_list(frame, strip, app, &files);
+            }
+        }
+    }
     draw_timeline(frame, timeline, app);
-    draw_status(frame, status, app);
+    draw_status(frame, status, app, mode);
+    if app.show_help {
+        draw_help(frame, frame.area());
+    }
 }
 
-// Two lines: a row of ticks, then "where am I" text and the "N new" badge.
+// Two lines: a row of ticks, then "where am I" text and the live/paused badge.
 fn draw_timeline(frame: &mut Frame, area: Rect, app: &App) {
     let [ticks_row, info_row] =
         Layout::vertical([Constraint::Length(1), Constraint::Length(1)]).areas(area);
@@ -74,33 +127,53 @@ fn draw_timeline(frame: &mut Frame, area: Rect, app: &App) {
         .collect();
     frame.render_widget(Paragraph::new(Line::from(spans)), ticks_row);
 
-    // Line 2: left = position, right = badge. Two paragraphs on the same row.
+    // Line 2: right = badge, left = position. The badge is decided first so
+    // the left text can be shortened to leave room for it.
+    let newer = app.newer_count();
+    let (badge_text, badge_style) = if app.live {
+        ("● LIVE".to_string(), GREEN)
+    } else if newer > 0 {
+        (format!("‖ PAUSED · {newer} new →"), YELLOW)
+    } else {
+        ("‖ PAUSED".to_string(), YELLOW)
+    };
+    let room = (info_row.width as usize).saturating_sub(badge_text.chars().count() + 2);
     let left = match app.playhead_snapshot() {
-        Some(snap) => format!(
-            "#{}/{} · {} · {}",
+        Some(snap) => position_text(
             snap.id,
             app.history.snapshots.len(),
-            snap.time.format("%H:%M:%S"),
-            snap.path.display()
+            &snap.time.format("%H:%M:%S").to_string(),
+            &snap.path.display().to_string(),
+            room,
         ),
         None => "no snapshots yet".to_string(),
     };
     frame.render_widget(Paragraph::new(left), info_row);
-    let newer = app.newer_count();
-    let badge = if app.live {
-        Span::styled("▶ LIVE", GREEN)
-    } else if newer > 0 {
-        Span::styled(format!("⏸ PAUSED · {newer} new →"), YELLOW)
-    } else {
-        Span::styled("⏸ PAUSED", YELLOW)
-    };
-    frame.render_widget(Paragraph::new(badge).alignment(Alignment::Right), info_row);
+    frame.render_widget(
+        Paragraph::new(Span::styled(badge_text, badge_style)).alignment(Alignment::Right),
+        info_row,
+    );
+}
+
+// "#3/6 · 22:15:21 · src/a.txt", dropping the time and then shortening the
+// path as `room` gets small.
+pub fn position_text(id: usize, total: usize, time: &str, path: &str, room: usize) -> String {
+    let full_prefix = format!("#{id}/{total} · {time} · ");
+    let short_prefix = format!("#{id}/{total} · ");
+    // Keep at least 12 columns for the path before giving something else up.
+    for prefix in [&full_prefix, &short_prefix] {
+        let path_room = room.saturating_sub(prefix.chars().count());
+        if path_room >= 12 {
+            return format!("{prefix}{}", shorten_path(path, path_room));
+        }
+    }
+    format!("#{id}/{total}")
 }
 
 fn draw_file_list(frame: &mut Frame, area: Rect, app: &App, files: &[FileEntry]) {
     let block = Block::bordered().title(" Changed files ");
-    // Inside the border, minus 2 columns for the highlight marker "> ".
-    let inner_width = area.width.saturating_sub(2 + 2) as usize;
+    // Inside the border, minus 1 column for the highlight marker ">".
+    let inner_width = area.width.saturating_sub(2 + 1) as usize;
 
     let items: Vec<ListItem> = files
         .iter()
@@ -110,7 +183,7 @@ fn draw_file_list(frame: &mut Frame, area: Rect, app: &App, files: &[FileEntry])
             let dot = if i == 0 { "● " } else { "  " };
             let counts = format!(" +{} -{}", f.added, f.removed);
             let room = inner_width.saturating_sub(dot.chars().count() + counts.chars().count());
-            let name = shorten(&f.path.display().to_string(), room);
+            let name = shorten_path(&f.path.display().to_string(), room);
             ListItem::new(Line::from(vec![
                 Span::styled(dot, GREEN),
                 Span::raw(name),
@@ -122,7 +195,7 @@ fn draw_file_list(frame: &mut Frame, area: Rect, app: &App, files: &[FileEntry])
 
     let list = List::new(items)
         .block(block)
-        .highlight_symbol("> ")
+        .highlight_symbol(">")
         .highlight_style(Style::new().add_modifier(Modifier::REVERSED));
     // A ListState remembers which row is highlighted. We make a fresh one each
     // frame from App's `selected`, so App stays the single source of truth.
@@ -134,15 +207,32 @@ fn draw_file_list(frame: &mut Frame, area: Rect, app: &App, files: &[FileEntry])
     frame.render_stateful_widget(list, area, &mut state);
 }
 
-// Cut a long path from the left, keeping the end (the file name matters most).
-fn shorten(text: &str, max: usize) -> String {
-    let count = text.chars().count();
-    if count <= max {
-        return text.to_string();
+// Shorten a path to at most `max` columns by dropping folders from the LEFT,
+// so the file name stays whole: `src/deep/snapshot.rs` -> `…/deep/snapshot.rs`
+// -> `…/snapshot.rs`. Only if even `…/name` is too long is the name itself cut.
+pub fn shorten_path(path: &str, max: usize) -> String {
+    if path.chars().count() <= max {
+        return path.to_string();
     }
+    let parts: Vec<&str> = path.split('/').collect();
+    let n = parts.len();
+    // Try keeping the last k parts, starting with the most (k = n - 1).
+    // `parts[n - k..]` is a slice: the last k items.
+    for k in (1..n).rev() {
+        let candidate = format!("…/{}", parts[n - k..].join("/"));
+        if candidate.chars().count() <= max {
+            return candidate;
+        }
+    }
+    // Nothing fits with its folder marker: cut the file name from the left.
     let keep = max.saturating_sub(1);
-    let tail: String = text.chars().skip(count - keep).collect();
-    format!("…{tail}")
+    let count = path.chars().count();
+    let tail: String = path.chars().skip(count.saturating_sub(keep)).collect();
+    if max == 0 {
+        String::new()
+    } else {
+        format!("…{tail}")
+    }
 }
 
 fn draw_diff(frame: &mut Frame, area: Rect, app: &App) {
@@ -171,11 +261,21 @@ fn draw_diff(frame: &mut Frame, area: Rect, app: &App) {
         return;
     };
 
-    let title = format!(
-        " {} · snapshot #{} · {} ",
-        current.path.display(),
+    // Title: `path · snapshot #id · kind [mode]`, with the path shortened to
+    // whatever room the pane has.
+    let mode_tag = match current.mode {
+        CompareMode::Step => "[step]",
+        CompareMode::Session => "[session]",
+    };
+    let rest = format!(
+        " · snapshot #{} · {} {mode_tag} ",
         current.id,
         current.kind.label()
+    );
+    let path_room = (area.width as usize).saturating_sub(2 + 1 + rest.chars().count());
+    let title = format!(
+        " {}{rest}",
+        shorten_path(&current.path.display().to_string(), path_room.max(8))
     );
 
     // Turn our DiffLines into ratatui Lines. We build every line, then
@@ -213,7 +313,95 @@ fn diff_line(l: &DiffLine) -> Line<'static> {
     ])
 }
 
-fn draw_status(frame: &mut Frame, area: Rect, app: &App) {
+// The key hints, as (priority, text) in the order they are shown. When space
+// runs short the hints with the biggest priority number are dropped first.
+const HINTS: &[(u8, &str)] = &[
+    (4, "↑↓ file"),
+    (3, "←→ time"),
+    (5, "L live"),
+    (6, "v mode"),
+    (7, "j/k scroll"),
+    (8, "Tab files"),
+    (2, "? help"),
+    (1, "q quit"),
+];
+const HINT_SEPARATOR: &str = "  ";
+
+// Build the status line for `width` columns. It is made of whole pieces only
+// (never a half-cut word) and is never longer than `width`. When space runs
+// short we give things up in this order, one step at a time, until it fits:
+// the least important hints, then the full folder path (shown as just the
+// folder name, then dropped), then more hints. `q quit` and `? help` last.
+// The first number is which left-hand text to use, the second is the hint
+// cutoff (hints with a priority number above it are hidden).
+const STEPS: &[(usize, u8)] = &[
+    (0, 8),
+    (0, 7),
+    (0, 6),
+    (0, 5),
+    (1, 5),
+    (1, 4),
+    (2, 4),
+    (2, 3),
+    (2, 2),
+    (3, 2),
+];
+
+// `narrow`: the file list is hidden and Tab is the only way to show it, so in
+// that layout the Tab hint is important. In the others it does nothing, so
+// it isn't shown at all.
+pub fn status_line(root: &Path, snapshots: usize, width: usize, narrow: bool) -> String {
+    let full = root.display().to_string();
+    let name = root
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| full.clone());
+    let lefts = [
+        format!("watching {full} · {snapshots} snapshots"),
+        format!("watching {name} · {snapshots} snapshots"),
+        format!("{snapshots} snapshots"),
+        String::new(),
+    ];
+
+    // `cutoff` keeps the hints whose priority number is <= cutoff.
+    let hints_for = |cutoff: u8| -> String {
+        HINTS
+            .iter()
+            .filter_map(|(priority, text)| {
+                let is_tab = text.starts_with("Tab");
+                if is_tab && !narrow {
+                    return None;
+                }
+                let priority = if is_tab { 3 } else { *priority };
+                (priority <= cutoff).then_some(*text)
+            })
+            .collect::<Vec<_>>()
+            .join(HINT_SEPARATOR)
+    };
+    let fits = |text: &str| text.chars().count() <= width;
+
+    for &(left, cutoff) in STEPS {
+        let (left, hints) = (&lefts[left], hints_for(cutoff));
+        let line = if left.is_empty() {
+            hints
+        } else {
+            format!("{left} · {hints}")
+        };
+        if fits(&line) {
+            return line;
+        }
+    }
+    // Hints only, as many as fit; then bare `q quit`; then nothing.
+    for cutoff in (1..=8).rev() {
+        let hints = hints_for(cutoff);
+        if fits(&hints) {
+            return hints;
+        }
+    }
+    String::new()
+}
+
+fn draw_status(frame: &mut Frame, area: Rect, app: &App, mode: LayoutMode) {
     // A recent notice replaces the normal status text: errors in red, others dim.
     if let Some(n) = &app.notice {
         let (prefix, style) = if n.is_error {
@@ -228,10 +416,11 @@ fn draw_status(frame: &mut Frame, area: Rect, app: &App) {
         );
         return;
     }
-    let text = format!(
-        "watching {} · {} snapshots · ↑↓ file  ←→ time  L live  j/k scroll  q quit",
-        app.root.display(),
-        app.history.snapshots.len()
+    let text = status_line(
+        &app.root,
+        app.history.snapshots.len(),
+        area.width as usize,
+        mode == LayoutMode::Narrow,
     );
     frame.render_widget(
         Paragraph::new(text).style(Style::new().add_modifier(Modifier::REVERSED)),
@@ -239,12 +428,66 @@ fn draw_status(frame: &mut Frame, area: Rect, app: &App) {
     );
 }
 
+// Every key, for the `?` popup.
+const HELP: &[(&str, &str)] = &[
+    ("↑ ↓", "select a file"),
+    ("← →", "step back / forward in time"),
+    ("Shift+← →  H", "jump 10 snapshots back / forward"),
+    ("Home", "first snapshot (pauses live)"),
+    ("End  L", "newest snapshot, back to live"),
+    ("j  k", "scroll the diff down / up"),
+    ("PgDn  PgUp", "scroll the diff by 10"),
+    ("g", "scroll to the top"),
+    ("v", "compare: step <-> session"),
+    ("Tab", "show / hide the file list (narrow)"),
+    ("?", "this help"),
+    ("q  Esc  Ctrl+C", "quit"),
+];
+
+fn draw_help(frame: &mut Frame, area: Rect) {
+    let key_width = HELP
+        .iter()
+        .map(|(k, _)| k.chars().count())
+        .max()
+        .unwrap_or(0);
+    let mut lines: Vec<Line> = HELP
+        .iter()
+        .map(|(key, what)| {
+            Line::from(vec![
+                Span::styled(format!("{key:<key_width$}"), CYAN),
+                Span::raw(format!("  {what}")),
+            ])
+        })
+        .collect();
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled("press any key to close", DIM)));
+
+    // Centre a box that fits its text, but never bigger than the screen.
+    let want_w = lines.iter().map(|l| l.width()).max().unwrap_or(0) as u16 + 4;
+    let want_h = lines.len() as u16 + 2;
+    let w = want_w.min(area.width);
+    let h = want_h.min(area.height);
+    let popup = Rect::new(
+        area.x + (area.width - w) / 2,
+        area.y + (area.height - h) / 2,
+        w,
+        h,
+    );
+    frame.render_widget(Clear, popup);
+    frame.render_widget(
+        Paragraph::new(lines).block(Block::bordered().title(" Help ")),
+        popup,
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::snapshot::History;
+    use crate::watcher::WatchMsg;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
+    use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use std::path::{Path, PathBuf};
 
     // Render into an in-memory screen and read it back as plain text.
@@ -262,67 +505,8 @@ mod tests {
         out
     }
 
-    #[test]
-    fn renders_two_panes_and_status() {
-        let mut h = History::new();
-        h.set_baseline(PathBuf::from("src/a.txt"), "one\ntwo\nthree\n".into());
-        h.record(
-            Path::new("src/a.txt"),
-            Some("one\nTWO\nthree\nfour\n".into()),
-        );
-        h.record(Path::new("b.txt"), Some("hello\nworld\n".into()));
-        let app = App::new(PathBuf::from("/proj"), h);
-
-        let screen = render(&app, 80, 20);
-        println!("{screen}");
-
-        assert!(screen.contains("Changed files"));
-        assert!(screen.contains("● b.txt +2 -0"));
-        assert!(screen.contains("src/a.txt +2 -1"));
-        assert!(screen.contains("b.txt · snapshot #2 · created"));
-        assert!(screen.contains("+hello"));
-        assert!(screen.contains("@@ -0,0 +1,2 @@"));
-        assert!(screen.contains(
-            "watching /proj · 2 snapshots · ↑↓ file  ←→ time  L live  j/k scroll  q quit"
-        ));
-    }
-
-    #[test]
-    fn renders_live_badge_and_loading_state() {
-        let mut app = App::loading(PathBuf::from("/proj"));
-        app.apply(crate::watcher::WatchMsg::BaselineFile(
-            "a".into(),
-            "x".into(),
-        ));
-        let screen = render(&app, 80, 20);
-        assert!(screen.contains("Loading baseline… 1 files"));
-        app.apply(crate::watcher::WatchMsg::BaselineDone(1));
-        app.apply(crate::watcher::WatchMsg::Changed(
-            "a".into(),
-            Some("y".into()),
-        ));
-        let screen = render(&app, 80, 20);
-        assert!(screen.contains("▶ LIVE"));
-        assert!(!screen.contains("Loading"));
-    }
-
-    #[test]
-    fn renders_error_and_skip_in_status_bar() {
-        let mut app = App::loading(PathBuf::from("/proj"));
-        app.apply(crate::watcher::WatchMsg::Error("disk on fire".into()));
-        let screen = render(&app, 80, 20);
-        assert!(screen.contains("error: disk on fire"));
-        app.apply(crate::watcher::WatchMsg::Skipped("pic.png".into()));
-        let screen = render(&app, 80, 20);
-        assert!(screen.contains("skipped binary/large: pic.png"));
-    }
-
-    #[test]
-    fn renders_empty_state() {
-        let app = App::new(PathBuf::from("/proj"), History::new());
-        let screen = render(&app, 80, 20);
-        assert!(screen.contains("Waiting for changes…"));
-        assert!(screen.contains("0 snapshots"));
+    fn press(app: &mut App, code: KeyCode) {
+        app.handle_key(KeyEvent::new(code, KeyModifiers::NONE));
     }
 
     // Fake session: 6 snapshots over 3 files, with a pause before #4 and #6.
@@ -351,6 +535,117 @@ mod tests {
         app
     }
 
+    // A session with a long path, to see shortening.
+    fn deep_app() -> App {
+        let mut h = History::new();
+        h.record(
+            Path::new("src/deeply/nested/folder/snapshot.rs"),
+            Some("fn a() {}\n".into()),
+        );
+        h.record(Path::new("README.md"), Some("# hi\n".into()));
+        h.record(
+            Path::new("src/deeply/nested/folder/snapshot.rs"),
+            Some("fn a() {}\nfn b() {}\n".into()),
+        );
+        App::new(PathBuf::from("/home/me/projects/rewind"), h)
+    }
+
+    #[test]
+    fn breakpoints() {
+        assert_eq!(layout_mode(140), LayoutMode::Wide);
+        assert_eq!(layout_mode(100), LayoutMode::Wide);
+        assert_eq!(layout_mode(99), LayoutMode::Medium);
+        assert_eq!(layout_mode(70), LayoutMode::Medium);
+        assert_eq!(layout_mode(69), LayoutMode::Narrow);
+        assert_eq!(layout_mode(1), LayoutMode::Narrow);
+    }
+
+    #[test]
+    fn shorten_path_keeps_the_file_name_whole() {
+        let p = "src/deeply/nested/snapshot.rs";
+        assert_eq!(shorten_path(p, 80), p);
+        assert_eq!(shorten_path(p, 29), p);
+        assert_eq!(shorten_path(p, 28), "…/deeply/nested/snapshot.rs");
+        assert_eq!(shorten_path(p, 20), "…/nested/snapshot.rs");
+        assert_eq!(shorten_path(p, 19), "…/snapshot.rs");
+        assert_eq!(shorten_path(p, 13), "…/snapshot.rs");
+        // Only when even `…/name` can't fit does the name itself get cut.
+        assert_eq!(shorten_path(p, 12), "…snapshot.rs");
+        assert_eq!(shorten_path("a.rs", 3), "…rs");
+        assert_eq!(shorten_path(p, 0), "");
+        // Never longer than asked, whatever the width.
+        for max in 0..40 {
+            assert!(shorten_path(p, max).chars().count() <= max);
+        }
+    }
+
+    #[test]
+    fn position_text_degrades_gracefully() {
+        let full = position_text(3, 6, "22:15:21", "src/a.txt", 60);
+        assert_eq!(full, "#3/6 · 22:15:21 · src/a.txt");
+        let no_time = position_text(3, 6, "22:15:21", "src/deeply/nested/a.txt", 25);
+        assert_eq!(no_time, "#3/6 · …/nested/a.txt");
+        assert_eq!(position_text(3, 6, "22:15:21", "src/a.txt", 5), "#3/6");
+    }
+
+    #[test]
+    fn status_line_always_fits_and_never_cuts_a_word() {
+        let root = Path::new("/home/me/projects/rewind");
+        let hint_texts: Vec<&str> = HINTS.iter().map(|(_, t)| *t).collect();
+        for narrow in [false, true] {
+            for width in 0..=200 {
+                let line = status_line(root, 12, width, narrow);
+                assert!(line.chars().count() <= width, "w{width}: {line:?}");
+                // Always ends on a complete hint or the snapshot count.
+                let whole = line.is_empty()
+                    || line.ends_with("snapshots")
+                    || hint_texts.iter().any(|t| line.ends_with(t));
+                assert!(whole, "w{width}: {line:?}");
+            }
+        }
+        let wide = status_line(root, 12, 200, false);
+        assert!(wide.starts_with("watching /home/me/projects/rewind · 12 snapshots · "));
+        assert!(!wide.contains("Tab"));
+        for t in hint_texts.iter().filter(|t| !t.starts_with("Tab")) {
+            assert!(wide.contains(t), "{t}");
+        }
+        // Squeezed: least important hints go first, `q quit` and `? help` last.
+        let tight = status_line(root, 12, 50, true);
+        assert!(
+            tight.contains("q quit") && tight.contains("? help"),
+            "{tight}"
+        );
+        assert!(
+            !tight.contains("j/k scroll") && !tight.contains("v mode"),
+            "{tight}"
+        );
+        assert!(status_line(root, 12, 150, true).contains("Tab files"));
+    }
+
+    #[test]
+    fn renders_two_panes_and_status() {
+        let mut h = History::new();
+        h.set_baseline(PathBuf::from("src/a.txt"), "one\ntwo\nthree\n".into());
+        h.record(
+            Path::new("src/a.txt"),
+            Some("one\nTWO\nthree\nfour\n".into()),
+        );
+        h.record(Path::new("b.txt"), Some("hello\nworld\n".into()));
+        let app = App::new(PathBuf::from("/proj"), h);
+
+        let screen = render(&app, 80, 20);
+        println!("{screen}");
+
+        assert!(screen.contains("Changed files"));
+        assert!(screen.contains(">● b.txt +2 -0"));
+        assert!(screen.contains("src/a.txt +2 -1"));
+        assert!(screen.contains("b.txt · snapshot #2 · created [step]"));
+        assert!(screen.contains("+hello"));
+        assert!(screen.contains("@@ -0,0 +1,2 @@"));
+        assert!(screen.contains("watching /proj · 2 snapshots · "));
+        assert!(screen.contains("q quit"));
+    }
+
     #[test]
     fn renders_timeline_with_playhead_at_3() {
         let app = fake_app();
@@ -358,15 +653,193 @@ mod tests {
         println!("{screen}");
 
         // Only files changed up to #3, with totals as of #3; ● on #3's file.
-        assert!(screen.contains("● src/a.txt +2 -1"));
+        assert!(screen.contains(">● src/a.txt +2 -1"));
         assert!(screen.contains("notes.md +1 -0"));
         assert!(!screen.contains("b.rs +"));
         // Diff pane shows snapshot #3 against #1.
-        assert!(screen.contains("src/a.txt · snapshot #3 · modified"));
+        assert!(screen.contains("src/a.txt · snapshot #3 · modified [step]"));
         assert!(screen.contains("+four"));
         // Timeline: ticks (blank gaps before #4 and #6), info line, badge.
         assert!(screen.contains("││┃ ││ │"), "ticks with gaps:\n{screen}");
         assert!(screen.contains("#3/6 · 22:15:21 · src/a.txt"));
-        assert!(screen.contains("⏸ PAUSED · 3 new →"));
+        assert!(screen.contains("‖ PAUSED · 3 new →"));
+    }
+
+    #[test]
+    fn session_mode_shows_in_the_title() {
+        let mut app = fake_app();
+        press(&mut app, KeyCode::Char('v'));
+        let screen = render(&app, 100, 24);
+        assert!(
+            screen.contains("snapshot #3 · modified [session]"),
+            "{screen}"
+        );
+        assert!(!screen.contains("[step]"));
+    }
+
+    #[test]
+    fn renders_live_badge_and_loading_state() {
+        let mut app = App::loading(PathBuf::from("/proj"));
+        app.apply(WatchMsg::BaselineFile("a".into(), "x".into()));
+        let screen = render(&app, 80, 20);
+        assert!(screen.contains("Loading baseline… 1 files"));
+        app.apply(WatchMsg::BaselineDone(1));
+        app.apply(WatchMsg::Changed("a".into(), Some("y".into())));
+        let screen = render(&app, 80, 20);
+        assert!(screen.contains("● LIVE"));
+        assert!(!screen.contains("Loading"));
+    }
+
+    #[test]
+    fn renders_error_and_skip_in_status_bar() {
+        let mut app = App::loading(PathBuf::from("/proj"));
+        app.apply(WatchMsg::Error("disk on fire".into()));
+        let screen = render(&app, 80, 20);
+        assert!(screen.contains("error: disk on fire"));
+        app.apply(WatchMsg::Skipped("pic.png".into()));
+        let screen = render(&app, 80, 20);
+        assert!(screen.contains("skipped binary/large: pic.png"));
+    }
+
+    #[test]
+    fn renders_empty_state() {
+        let app = App::new(PathBuf::from("/proj"), History::new());
+        let screen = render(&app, 80, 20);
+        assert!(screen.contains("Waiting for changes…"));
+        assert!(screen.contains("0 snapshots"));
+    }
+
+    // Column of the first `┐` on the top row = the file list's right edge.
+    fn list_right_edge(screen: &str) -> usize {
+        screen
+            .lines()
+            .next()
+            .unwrap()
+            .chars()
+            .position(|c| c == '┐')
+            .unwrap()
+    }
+
+    #[test]
+    fn file_list_width_follows_the_breakpoints() {
+        let app = fake_app();
+        // 140 columns: 30% = 42 wide, so the `┐` is in column 41.
+        assert_eq!(list_right_edge(&render(&app, 140, 30)), 41);
+        // 90 columns: exactly 24 wide, so column 23.
+        assert_eq!(list_right_edge(&render(&app, 90, 24)), 23);
+        assert_eq!(list_right_edge(&render(&app, 99, 24)), 23);
+        // 60 columns: the list is hidden, only the diff pane's border shows.
+        let narrow = render(&app, 60, 20);
+        assert!(!narrow.contains("Changed files"));
+        assert!(narrow.contains("src/a.txt · snapshot #3"));
+    }
+
+    #[test]
+    fn narrow_frame_60x20_with_and_without_overlay() {
+        let mut app = deep_app();
+        let closed = render(&app, 60, 20);
+        println!("--- 60x20, file list hidden\n{closed}");
+        assert!(!closed.contains("Changed files"));
+        assert!(
+            closed.contains("Tab files"),
+            "narrow status mentions Tab:\n{closed}"
+        );
+        assert_eq!(closed.lines().count(), 20);
+
+        press(&mut app, KeyCode::Tab);
+        let open = render(&app, 60, 20);
+        println!("--- 60x20, Tab pressed (overlay)\n{open}");
+        assert!(open.contains("Changed files"));
+        assert!(open.contains("README.md"));
+        // The overlay covers the left of the diff pane; its right part (the
+        // end of the title) is still visible.
+        assert!(open.contains("modified [step]"));
+    }
+
+    #[test]
+    fn medium_frame_90x24_shortens_paths() {
+        let app = deep_app();
+        let screen = render(&app, 90, 24);
+        println!("--- 90x24\n{screen}");
+        assert_eq!(list_right_edge(&screen), 23);
+        // The 24-column list shows the file name whole, folders cut on the left.
+        assert!(screen.contains("…/snapshot.rs"), "{screen}");
+        assert!(!screen.contains("…shot.rs"));
+        assert!(screen.contains("README.md"));
+    }
+
+    #[test]
+    fn wide_frame_140x30() {
+        let app = deep_app();
+        let screen = render(&app, 140, 30);
+        // Plenty of room: nothing shortened.
+        assert!(screen.contains("src/deeply/nested/folder/snapshot.rs"));
+        assert!(screen.contains("watching /home/me/projects/rewind · 3 snapshots"));
+        assert_eq!(screen.lines().count(), 30);
+    }
+
+    #[test]
+    fn help_popup_lists_every_key_and_closes_on_any_key() {
+        let mut app = fake_app();
+        press(&mut app, KeyCode::Char('?'));
+        let screen = render(&app, 100, 30);
+        println!("{screen}");
+        for needle in [
+            "Help",
+            "select a file",
+            "jump 10 snapshots",
+            "first snapshot",
+            "back to live",
+            "scroll the diff down",
+            "compare: step <-> session",
+            "show / hide the file list",
+            "quit",
+            "press any key to close",
+        ] {
+            assert!(screen.contains(needle), "{needle}");
+        }
+        press(&mut app, KeyCode::Char('x'));
+        assert!(!render(&app, 100, 30).contains("press any key to close"));
+        // Popups never crash on tiny screens.
+        press(&mut app, KeyCode::Char('?'));
+        let _ = render(&app, 20, 5);
+        let _ = render(&app, 1, 1);
+        let _ = render(&app, 0, 0);
+    }
+
+    // Emoji are drawn two cells wide in many terminals and break alignment.
+    // Every non-ASCII character we draw must be on this list of narrow glyphs
+    // and measure exactly one column.
+    #[test]
+    fn only_single_width_glyphs() {
+        const ALLOWED: &str = "│┃┌┐└┘─…·→←↑↓●‖";
+        let mut app = fake_app();
+        let mut screens = vec![
+            render(&app, 140, 30),
+            render(&app, 90, 24),
+            render(&app, 60, 20),
+        ];
+        press(&mut app, KeyCode::Char('v'));
+        press(&mut app, KeyCode::Tab);
+        screens.push(render(&app, 60, 20));
+        press(&mut app, KeyCode::Tab);
+        press(&mut app, KeyCode::Char('?'));
+        screens.push(render(&app, 100, 30));
+        app.live = true;
+        screens.push(render(&app, 100, 24));
+        for screen in screens {
+            for c in screen.chars().filter(|c| !c.is_ascii() && *c != '\n') {
+                assert!(
+                    ALLOWED.contains(c),
+                    "unexpected glyph {c:?} (U+{:04X})",
+                    c as u32
+                );
+                assert_eq!(
+                    Span::raw(c.to_string()).width(),
+                    1,
+                    "{c:?} is not one column wide"
+                );
+            }
+        }
     }
 }

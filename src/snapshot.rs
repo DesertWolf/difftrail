@@ -102,6 +102,16 @@ impl History {
         self.upto(upto_id).iter().rev().find(|s| s.path == path)
     }
 
+    // The file's contents as of snapshot `id`: the newest snapshot of the path
+    // at or before `id`, or the startup baseline if it hasn't changed yet.
+    // `None` means the file did not exist at that point (new, or deleted).
+    pub fn contents_at(&self, path: &Path, id: usize) -> Option<&str> {
+        match self.latest_for(path, id) {
+            Some(snap) => snap.contents.as_deref(),
+            None => self.baseline_of(path),
+        }
+    }
+
     // Look up a snapshot by id. Ids start at 1, so id N is at index N - 1.
     pub fn get(&self, id: usize) -> Option<&Snapshot> {
         self.snapshots.get(id.checked_sub(1)?)
@@ -278,6 +288,24 @@ mod tests {
             h.latest_for(&p("b.txt"), 5).unwrap().kind,
             ChangeKind::Deleted
         );
+    }
+
+    #[test]
+    fn contents_at_walks_baseline_edits_and_delete() {
+        let mut h = History::new();
+        h.set_baseline(p("a.txt"), "base".into());
+        h.record(&p("a.txt"), Some("v1".into())); // 1
+        h.record(&p("b.txt"), Some("new".into())); // 2
+        h.record(&p("a.txt"), None); // 3: deleted
+        h.record(&p("a.txt"), Some("v2".into())); // 4: back again
+        assert_eq!(h.contents_at(&p("a.txt"), 0), Some("base")); // before anything
+        assert_eq!(h.contents_at(&p("a.txt"), 1), Some("v1"));
+        assert_eq!(h.contents_at(&p("a.txt"), 2), Some("v1"));
+        assert_eq!(h.contents_at(&p("a.txt"), 3), None); // deleted by then
+        assert_eq!(h.contents_at(&p("a.txt"), 4), Some("v2"));
+        assert_eq!(h.contents_at(&p("b.txt"), 1), None); // not created yet
+        assert_eq!(h.contents_at(&p("b.txt"), 2), Some("new"));
+        assert_eq!(h.contents_at(&p("nope"), 4), None);
     }
 
     #[test]

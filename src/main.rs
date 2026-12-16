@@ -18,6 +18,7 @@ mod app;
 mod debuglog;
 mod diff;
 mod logmode;
+mod rules;
 mod snapshot;
 mod timeline;
 mod ui;
