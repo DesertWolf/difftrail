@@ -1,5 +1,6 @@
 // Rewind: watch a folder, record real changes as snapshots, show diffs.
 // Default is a full-screen terminal UI (ratatui); `--log` prints to stdout.
+// `--turn-gap <seconds>` sets how long a pause starts a new turn (default 3).
 //
 // Threads: a worker thread (watcher.rs) watches and reads files and sends
 // messages; this main thread owns all the state (History) and the screen.
@@ -21,6 +22,7 @@ mod logmode;
 mod rules;
 mod snapshot;
 mod timeline;
+mod turns;
 mod ui;
 mod watcher;
 
@@ -47,12 +49,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut log_mode = false;
     let mut show_diff = true;
     let mut debug_log: Option<String> = None;
+    let mut turn_gap = turns::DEFAULT_GAP;
     let mut path_arg: Option<String> = None;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--log" => log_mode = true,
             "--no-diff" => show_diff = false,
+            "--turn-gap" => {
+                let text = args.next().ok_or("--turn-gap needs a number of seconds")?;
+                let seconds: f64 = text
+                    .parse()
+                    .map_err(|_| format!("--turn-gap: '{text}' is not a number of seconds"))?;
+                // `try_from_secs_f64` rejects negative, NaN and absurdly big values.
+                turn_gap = Duration::try_from_secs_f64(seconds)
+                    .map_err(|_| format!("--turn-gap: '{text}' is not a valid duration"))?;
+            }
             // `args.next()` takes the word after the flag.
             "--debug-log" => debug_log = Some(args.next().ok_or("--debug-log needs a file name")?),
             _ if path_arg.is_none() => path_arg = Some(arg),
@@ -85,7 +97,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         // installs a panic hook that puts the terminal back.
         let mut terminal = ratatui::init();
         guard_panic_hook();
-        let result = run_tui(&mut terminal, App::loading(root), &rx);
+        let result = run_tui(
+            &mut terminal,
+            App::loading(root).with_turn_gap(turn_gap),
+            &rx,
+        );
         // Every way out of `run_tui` (Ok or Err) lands here: tell the worker
         // to stop, give the terminal back right away, then wait (briefly) for
         // the worker. A panic on this thread is restored by ratatui's hook.

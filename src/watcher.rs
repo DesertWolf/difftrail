@@ -210,7 +210,7 @@ fn baseline(
     // it. We remember a send failure (the receiver is gone, meaning
     // shutdown) and report it afterwards.
     let mut send_failed = false;
-    rules::walk_files(root, |path| {
+    rules::walk_files(root, true, |path| {
         if send_failed || stop.load(Ordering::Relaxed) {
             return;
         }
@@ -255,7 +255,7 @@ impl Debounce {
     fn new(root: &Path) -> Self {
         Debounce {
             root: root.to_path_buf(),
-            rules: Rules::new(root),
+            rules: Rules::new(root, true),
             pending: BTreeSet::new(),
             last_event: Instant::now(),
         }

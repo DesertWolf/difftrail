@@ -5,6 +5,12 @@
 //      `.rewindignore` (same syntax as .gitignore), using the `ignore` crate
 //      that ripgrep is built on. `.git/` and `.rewind/` are always ignored.
 //
+// Extra rules that apply when the project has no .gitignore of its own:
+// `target/` and `node_modules/` are skipped (they are huge and never what you
+// want to review). A project that has a .gitignore is in charge of its own
+// list. Your global git excludes file (`core.excludesFile`, or
+// `~/.config/git/ignore`) is read too.
+//
 // The baseline walk uses `ignore::WalkBuilder` (it applies the rules itself).
 // For live file events we check one path at a time, so `Rules` below applies
 // the same files by hand.
@@ -19,6 +25,12 @@ use ignore::{Match, WalkBuilder};
 // (`.rewind/` doesn't exist yet; it is reserved for Rewind's own data.)
 const ALWAYS_IGNORED: &[&str] = &[".git", ".rewind"];
 const PROJECT_IGNORE_FILE: &str = ".rewindignore";
+// Folders skipped when the project folder has no .gitignore.
+const DEFAULT_IGNORED_DIRS: &[&str] = &["target", "node_modules"];
+
+fn has_gitignore(root: &Path) -> bool {
+    root.join(".gitignore").is_file()
+}
 
 // True for the temp/backup file names editors and tools create mid-save.
 pub fn is_temp_name(name: &str) -> bool {
@@ -50,25 +62,38 @@ fn is_always_ignored(name: &str) -> bool {
 // methods that each change one setting and return the builder (so calls chain
 // with dots), and finish with `.build()`. It's how Rust code makes things
 // with many optional settings, since functions can't have default arguments.
-pub fn walk_files(root: &Path, mut visit: impl FnMut(PathBuf)) {
+//
+// `use_global` says whether to read the user's global git excludes. (Tests
+// pass false so they don't depend on whoever runs them.)
+pub fn walk_files(root: &Path, use_global: bool, mut visit: impl FnMut(PathBuf)) {
+    // No .gitignore in the project: fall back to skipping target/ and
+    // node_modules/. Worked out once, then captured by the closure below.
+    let use_defaults = !has_gitignore(root);
     let walker = WalkBuilder::new(root)
         .hidden(false) // dotfiles are normal files for us (.env, .eslintrc...)
         .git_ignore(true)
         .git_exclude(true)
-        .git_global(false) // your personal global ignore isn't this project's
+        // `ignore` finds the global file itself: `core.excludesFile` from your
+        // git config, else `~/.config/git/ignore`.
+        .git_global(use_global)
         .parents(false) // don't read ignore files above the project folder
         .require_git(false) // honour .gitignore even without a .git folder
         .follow_links(false) // so symlink loops can't trap us
         .add_custom_ignore_filename(PROJECT_IGNORE_FILE)
         // `filter_entry` takes a closure that decides, per entry, whether to
         // look at it (and, for folders, whether to go inside).
-        .filter_entry(|entry| {
-            // `to_str` can fail for odd file names, so `is_none_or` keeps
-            // them (we are only trying to drop the always-ignored folders).
-            entry
-                .file_name()
-                .to_str()
-                .is_none_or(|name| !is_always_ignored(name))
+        // `move` gives the closure its own copy of `use_defaults` (a bool is
+        // copied, not borrowed): the walker keeps the closure beyond this
+        // function's local variables.
+        .filter_entry(move |entry| {
+            // `to_str` can fail for odd file names; we keep those (we are
+            // only trying to drop the folders we know about).
+            let Some(name) = entry.file_name().to_str() else {
+                return true;
+            };
+            let is_dir = entry.file_type().is_some_and(|t| t.is_dir());
+            let default_skip = use_defaults && is_dir && DEFAULT_IGNORED_DIRS.contains(&name);
+            !is_always_ignored(name) && !default_skip
         })
         .build();
 
@@ -89,13 +114,24 @@ pub struct Rules {
     // means "this folder has no ignore rules". Behind this cache, a busy
     // build folder doesn't mean re-reading .gitignore thousands of times.
     cache: HashMap<PathBuf, Option<Gitignore>>,
+    // Is there a .gitignore in the root? (Worked out lazily; forgotten when
+    // an ignore file changes.)
+    has_gitignore: Option<bool>,
+    // The user's global git excludes, if any. Lowest priority.
+    global: Option<Gitignore>,
 }
 
 impl Rules {
-    pub fn new(root: &Path) -> Self {
+    // `use_global`: also apply the user's global git excludes file.
+    pub fn new(root: &Path, use_global: bool) -> Self {
+        // `Gitignore::global()` returns the parsed file plus an optional
+        // error; a missing file is simply an empty rule set.
+        let global = use_global.then(|| Gitignore::global().0);
         Rules {
             root: root.to_path_buf(),
             cache: HashMap::new(),
+            has_gitignore: None,
+            global,
         }
     }
 
@@ -106,6 +142,7 @@ impl Rules {
             && (name == ".gitignore" || name == PROJECT_IGNORE_FILE || name == "exclude")
         {
             self.cache.clear();
+            self.has_gitignore = None;
         }
 
         let names: Vec<&str> = rel.iter().filter_map(|c| c.to_str()).collect();
@@ -123,6 +160,10 @@ impl Rules {
         // A file is ignored if it, or any folder above it, is ignored. Walk
         // down from the root: at each step ask the rules of every folder
         // above (the deepest folder's rules win, like git does).
+        let root = &self.root;
+        let use_defaults = !*self
+            .has_gitignore
+            .get_or_insert_with(|| has_gitignore(root));
         let mut dir = self.root.clone();
         let mut dirs: Vec<PathBuf> = vec![dir.clone()];
         for (i, name) in names.iter().enumerate() {
@@ -131,6 +172,9 @@ impl Rules {
             // Folders above the last part are folders by definition; for the
             // last part we ask the file system (a deleted path says "no").
             let is_dir = !is_last || path.is_dir();
+            if use_defaults && is_dir && DEFAULT_IGNORED_DIRS.contains(name) {
+                return true;
+            }
             if self.ignored_here(&dirs, &path, is_dir) {
                 return true;
             }
@@ -156,7 +200,11 @@ impl Rules {
                 Match::None => {}
             }
         }
-        false
+        // Nothing in the project decided: ask the global excludes file.
+        match &self.global {
+            Some(global) => global.matched(path, is_dir).is_ignore(),
+            None => false,
+        }
     }
 }
 
@@ -232,7 +280,7 @@ mod tests {
     #[test]
     fn rules_match_gitignore_exclude_rewindignore_and_nested_files() {
         let root = project();
-        let mut rules = Rules::new(&root);
+        let mut rules = Rules::new(&root, false);
         for ignored in [
             "debug.log",
             "sub/deep/x.log",
@@ -262,7 +310,7 @@ mod tests {
     #[test]
     fn editing_gitignore_takes_effect() {
         let root = project();
-        let mut rules = Rules::new(&root);
+        let mut rules = Rules::new(&root, false);
         assert!(!rules.is_ignored(Path::new("notes.md")));
         fs::write(root.join(".gitignore"), "notes.md\n").unwrap();
         // The event for the .gitignore edit itself clears the cache.
@@ -288,7 +336,7 @@ mod tests {
             fs::write(root.join(f), "x").unwrap();
         }
         let mut found = Vec::new();
-        walk_files(&root, |p| {
+        walk_files(&root, false, |p| {
             found.push(p.strip_prefix(&root).unwrap().display().to_string())
         });
         found.sort();
@@ -303,6 +351,83 @@ mod tests {
                 "sub/ok.txt"
             ]
         );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // A project folder with no .gitignore at all.
+    fn bare_project() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "rewind-bare-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("target/debug")).unwrap();
+        fs::create_dir_all(dir.join("node_modules/pkg")).unwrap();
+        fs::create_dir_all(dir.join("web/node_modules/pkg")).unwrap();
+        dir.canonicalize().unwrap()
+    }
+
+    #[test]
+    fn without_a_gitignore_target_and_node_modules_are_skipped() {
+        let root = bare_project();
+        let mut rules = Rules::new(&root, false);
+        for ignored in [
+            "target/debug/rewind",
+            "node_modules/pkg/index.js",
+            "web/node_modules/pkg/index.js", // at any depth
+            "target",
+        ] {
+            assert!(rules.is_ignored(Path::new(ignored)), "{ignored}");
+        }
+        for kept in [
+            "src/main.rs",
+            "targets.txt",
+            "my_target/x",
+            "node_modules.md",
+        ] {
+            assert!(!rules.is_ignored(Path::new(kept)), "{kept}");
+        }
+
+        for f in [
+            "target/debug/a",
+            "node_modules/pkg/b",
+            "web/node_modules/pkg/c",
+            "keep.rs",
+        ] {
+            fs::write(root.join(f), "x").unwrap();
+        }
+        let mut found = Vec::new();
+        walk_files(&root, false, |p| {
+            found.push(p.strip_prefix(&root).unwrap().display().to_string())
+        });
+        assert_eq!(found, ["keep.rs"]);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_project_gitignore_takes_over_the_default_list() {
+        let root = bare_project();
+        fs::write(root.join(".gitignore"), "*.log\n").unwrap();
+        let mut rules = Rules::new(&root, false);
+        // The project says nothing about target/, so it is NOT skipped now.
+        assert!(!rules.is_ignored(Path::new("target/debug/rewind")));
+        assert!(rules.is_ignored(Path::new("a.log")));
+        fs::write(root.join("target/debug/a"), "x").unwrap();
+        let mut found = Vec::new();
+        walk_files(&root, false, |p| {
+            found.push(p.strip_prefix(&root).unwrap().display().to_string())
+        });
+        found.sort();
+        assert_eq!(found, [".gitignore", "target/debug/a"]);
+
+        // Adding a .gitignore while running switches the rules over, and
+        // removing it switches back (the event on the file clears the cache).
+        let mut rules = Rules::new(&root, false);
+        assert!(!rules.is_ignored(Path::new("target/x")));
+        fs::remove_file(root.join(".gitignore")).unwrap();
+        rules.is_ignored(Path::new(".gitignore"));
+        assert!(rules.is_ignored(Path::new("target/x")));
         let _ = fs::remove_dir_all(&root);
     }
 }

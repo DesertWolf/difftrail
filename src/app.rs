@@ -1,14 +1,18 @@
 // All the program's screen state lives in `App`. The UI code (ui.rs) only
 // reads it; key presses and new snapshots are the only things that change it.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use crate::diff::{FileDiff, diff_text};
 use crate::snapshot::{ChangeKind, History, Snapshot};
+use crate::turns::{self, DEFAULT_GAP, Turn};
 use crate::watcher::WatchMsg;
+
+// One row of the file list (path and +/- totals).
+pub use crate::turns::FileTotals as FileEntry;
 
 // How far Shift+arrow / H / L jump along the timeline.
 const JUMP: usize = 10;
@@ -20,6 +24,9 @@ const NOTICE_TTL: Duration = Duration::from_secs(5);
 pub enum CompareMode {
     // This snapshot against the one before it (what just changed).
     Step,
+    // Each file as it was before the playhead's turn started, against its
+    // contents as of the playhead: "what did the AI do in this step?"
+    Turn,
     // The file as of the playhead against its baseline (everything this
     // session changed).
     Session,
@@ -39,6 +46,11 @@ pub struct App {
     // Live mode: the playhead follows every new snapshot.
     pub live: bool,
     pub mode: CompareMode,
+    // A pause of at least this long between snapshots starts a new turn.
+    pub turn_gap: Duration,
+    // Remembers whether the "editing" indicator was showing, so `tick` can
+    // tell when it changes and ask for a redraw.
+    was_editing: bool,
     pub show_help: bool,
     // On narrow terminals the file list is hidden; Tab shows it on top of the diff.
     pub show_files: bool,
@@ -57,19 +69,14 @@ pub struct Notice {
     pub since: Instant,
 }
 
-// One row of the file list.
-pub struct FileEntry {
-    pub path: PathBuf,
-    pub added: usize, // totals up to the playhead, compared with the baseline
-    pub removed: usize,
-}
-
 // What the right-hand pane shows.
 pub struct CurrentDiff {
     pub path: PathBuf,
     pub id: usize,
     pub kind: ChangeKind,
     pub mode: CompareMode,
+    // (this turn's number, how many turns), both counting from 1.
+    pub turn: Option<(usize, usize)>,
     pub diff: FileDiff,
 }
 
@@ -86,12 +93,20 @@ impl App {
             root,
             live: true,
             mode: CompareMode::Step,
+            turn_gap: DEFAULT_GAP,
+            was_editing: false,
             show_help: false,
             show_files: false,
             baseline_done: true,
             baseline_files: 0,
             notice: None,
         }
+    }
+
+    // Builder-style setter: `App::loading(root).with_turn_gap(gap)`.
+    pub fn with_turn_gap(mut self, gap: Duration) -> Self {
+        self.turn_gap = gap;
+        self
     }
 
     // An App for a fresh run: empty history, baseline still loading.
@@ -145,13 +160,75 @@ impl App {
 
     // Call once per loop pass. Clears an expired notice; true if it did.
     pub fn tick(&mut self) -> bool {
-        match &self.notice {
-            Some(n) if n.since.elapsed() >= NOTICE_TTL => {
-                self.notice = None;
-                true
-            }
-            _ => false,
+        let mut changed = false;
+        if matches!(&self.notice, Some(n) if n.since.elapsed() >= NOTICE_TTL) {
+            self.notice = None;
+            changed = true;
         }
+        // The "… editing" label disappears by itself once the gap has passed,
+        // with no new snapshot to trigger a redraw, so we watch for it here.
+        let editing = self.is_editing();
+        if editing != self.was_editing {
+            self.was_editing = editing;
+            changed = true;
+        }
+        changed
+    }
+
+    // Live, and the newest snapshot is younger than the turn gap: the current
+    // turn is probably still in progress.
+    pub fn is_editing(&self) -> bool {
+        if !self.live {
+            return false;
+        }
+        match self.history.snapshots.last() {
+            // `to_std` fails if the clock went backwards: then, not editing.
+            Some(last) => (chrono::Local::now() - last.time)
+                .to_std()
+                .map(|age| age < self.turn_gap)
+                .unwrap_or(false),
+            None => false,
+        }
+    }
+
+    // ---- turns ----
+
+    // All turns, recomputed on demand (it's one pass over the snapshots).
+    pub fn turns(&self) -> Vec<Turn> {
+        turns::group_turns(&self.history.snapshots, self.turn_gap)
+    }
+
+    // The turn the playhead is in. `Turn` is a small `Copy` struct, so we
+    // return it by value rather than a reference into a temporary Vec.
+    pub fn playhead_turn(&self) -> Option<Turn> {
+        let all = self.turns();
+        turns::turn_of(&all, self.playhead).copied()
+    }
+
+    // The playhead's turn number (from 1) and how many turns there are.
+    pub fn turn_position(&self) -> Option<(usize, usize)> {
+        let all = self.turns();
+        let turn = turns::turn_of(&all, self.playhead)?;
+        Some((turn.index + 1, all.len()))
+    }
+
+    // Files, +/- totals for the playhead's turn so far.
+    pub fn turn_summary(&self) -> Option<turns::TurnSummary> {
+        let turn = self.playhead_turn()?;
+        Some(turns::summarize(&self.history, &turn, self.playhead))
+    }
+
+    // The paths in the file list, in order, without computing any diffs.
+    fn listed_paths(&self) -> Vec<&Path> {
+        if self.history.snapshots.is_empty() {
+            return Vec::new();
+        }
+        if self.mode == CompareMode::Turn
+            && let Some(turn) = self.playhead_turn()
+        {
+            return turns::files_touched(&self.history, &turn, self.playhead);
+        }
+        self.history.files_at(self.playhead_id())
     }
 
     // Jump to the newest snapshot and show its file from the top.
@@ -191,6 +268,12 @@ impl App {
         if self.history.snapshots.is_empty() {
             return Vec::new();
         }
+        // Turn mode: only files touched in this turn, with turn-level totals.
+        if self.mode == CompareMode::Turn
+            && let Some(summary) = self.turn_summary()
+        {
+            return summary.files;
+        }
         let p = self.playhead_id();
         self.history
             .files_at(p)
@@ -221,17 +304,24 @@ impl App {
             return None;
         }
         let p = self.playhead_id();
-        let files = self.history.files_at(p);
-        let path = *files.get(self.selected)?;
+        let paths = self.listed_paths();
+        let path = *paths.get(self.selected)?;
         let snap = self.history.latest_for(path, p)?;
-        // `Step` compares with what came just before this snapshot;
-        // `Session` compares the file as of the playhead with its baseline.
-        let (old, new) = match self.mode {
-            CompareMode::Step => (self.history.before(snap.id), snap.contents.as_deref()),
-            CompareMode::Session => (
+        // What we compare depends on the mode:
+        //  Step:    the snapshot against the one just before it.
+        //  Turn:    as of the playhead against just before the turn started.
+        //  Session: as of the playhead against the baseline.
+        let turn = self.playhead_turn();
+        let (old, new) = match (self.mode, turn) {
+            (CompareMode::Turn, Some(t)) => (
+                self.history.contents_at(path, t.first),
+                self.history.contents_at(path, p),
+            ),
+            (CompareMode::Session, _) => (
                 self.history.baseline_of(path),
                 self.history.contents_at(path, p),
             ),
+            _ => (self.history.before(snap.id), snap.contents.as_deref()),
         };
         let diff = diff_text(old.unwrap_or(""), new.unwrap_or(""));
         Some(CurrentDiff {
@@ -239,6 +329,7 @@ impl App {
             id: snap.id,
             kind: snap.kind,
             mode: self.mode,
+            turn: self.turn_position(),
             diff,
         })
     }
@@ -265,7 +356,9 @@ impl App {
             KeyCode::Esc => self.quit(),
             KeyCode::Char('?') => self.show_help = true,
             KeyCode::Tab => self.show_files = !self.show_files,
-            KeyCode::Char('v') => self.toggle_mode(),
+            KeyCode::Char('v') => self.cycle_mode(),
+            KeyCode::Char('[') => self.prev_turn(),
+            KeyCode::Char(']') => self.next_turn(),
             KeyCode::Down => self.select_next(),
             KeyCode::Up => self.select_prev(),
             KeyCode::Left if shift => self.playhead_back(JUMP),
@@ -288,16 +381,50 @@ impl App {
         self.should_quit = true;
     }
 
-    pub fn toggle_mode(&mut self) {
+    // step -> turn -> session -> step ...
+    pub fn cycle_mode(&mut self) {
         self.mode = match self.mode {
-            CompareMode::Step => CompareMode::Session,
+            CompareMode::Step => CompareMode::Turn,
+            CompareMode::Turn => CompareMode::Session,
             CompareMode::Session => CompareMode::Step,
         };
-        self.scroll = 0; // a different diff: start at its top
+        // The file list can change with the mode (turn mode lists fewer
+        // files), and so does the diff: start from the top.
+        self.selected = 0;
+        self.scroll = 0;
+    }
+
+    // `[`: jump to the last snapshot of the previous turn. Like going back
+    // with ←, this pauses live mode.
+    pub fn prev_turn(&mut self) {
+        let Some(current) = self.playhead_turn() else {
+            return;
+        };
+        if current.index == 0 {
+            return; // already in the first turn
+        }
+        if let Some(previous) = self.turns().get(current.index - 1) {
+            self.live = false;
+            self.set_playhead(previous.last);
+        }
+    }
+
+    // `]`: jump to the last snapshot of the next turn. In the last turn that
+    // is the newest snapshot, and reaching the newest resumes live mode.
+    pub fn next_turn(&mut self) {
+        let all = self.turns();
+        let Some(current) = turns::turn_of(&all, self.playhead) else {
+            return;
+        };
+        let target = all.get(current.index + 1).unwrap_or(current).last;
+        self.set_playhead(target);
+        if self.playhead == self.history.snapshots.len().saturating_sub(1) {
+            self.live = true;
+        }
     }
 
     pub fn select_next(&mut self) {
-        let count = self.files().len();
+        let count = self.listed_paths().len();
         if self.selected + 1 < count {
             self.selected += 1;
             self.scroll = 0; // a different file: start at its top
@@ -664,6 +791,7 @@ mod tests {
 
         app.scroll = 2;
         app.handle_key(key(KeyCode::Char('v')));
+        app.handle_key(key(KeyCode::Char('v'))); // step -> turn -> session
         assert_eq!((app.mode, app.scroll), (CompareMode::Session, 0));
         // Session: both edits against the baseline.
         let session = app.current_diff().unwrap();
@@ -686,6 +814,7 @@ mod tests {
         h.record(Path::new("new.txt"), Some("x\n".into())); // #1
         h.record(Path::new("old.txt"), None); // #2
         let mut app = App::new(PathBuf::from("/proj"), h);
+        app.handle_key(key(KeyCode::Char('v')));
         app.handle_key(key(KeyCode::Char('v')));
         let d = app.current_diff().unwrap(); // old.txt deleted
         assert_eq!((d.diff.added, d.diff.removed), (0, 2));
@@ -722,5 +851,165 @@ mod tests {
         assert!(!app.show_files && !app.should_quit);
         app.handle_key(key(KeyCode::Esc));
         assert!(app.should_quit);
+    }
+
+    // ---- turns ----
+
+    // Five snapshots in three turns (seconds: 0 | 10 11 12 | 30), with a
+    // baseline for a.rs. Snapshot indexes: 0 | 1 2 3 | 4.
+    fn turns_app() -> App {
+        let mut h = History::new();
+        h.set_baseline(PathBuf::from("a.rs"), "1\n2\n3\n".into());
+        h.record(Path::new("a.rs"), Some("1\nTWO\n3\n".into()));
+        h.record(Path::new("b.rs"), Some("new\n".into()));
+        h.record(Path::new("a.rs"), Some("1\nTWO\n3\n4\n".into()));
+        h.record(Path::new("a.rs"), Some("ONE\nTWO\n3\n4\n".into()));
+        h.record(Path::new("c.rs"), Some("c\n".into()));
+        let start = chrono::Local::now() - chrono::TimeDelta::seconds(600);
+        for (snap, secs) in h.snapshots.iter_mut().zip([0, 10, 11, 12, 30]) {
+            snap.time = start + chrono::TimeDelta::seconds(secs);
+        }
+        App::new(PathBuf::from("/proj"), h)
+    }
+
+    #[test]
+    fn turns_follow_the_configured_gap() {
+        let app = turns_app();
+        assert_eq!(app.turns().len(), 3);
+        assert_eq!(app.turn_position(), Some((3, 3)));
+        // A 15 second gap merges the 10..12 burst with nothing, but joins the
+        // first turn to it (10 s apart) and keeps 30 s apart.
+        let app = turns_app().with_turn_gap(Duration::from_secs(15));
+        assert_eq!(app.turns().len(), 2);
+        // A tiny gap makes every snapshot its own turn.
+        let app = turns_app().with_turn_gap(Duration::from_millis(1));
+        assert_eq!(app.turns().len(), 5);
+    }
+
+    #[test]
+    fn v_cycles_step_turn_session() {
+        let mut app = turns_app();
+        app.selected = 1;
+        app.handle_key(key(KeyCode::Char('v')));
+        assert_eq!((app.mode, app.selected), (CompareMode::Turn, 0));
+        app.handle_key(key(KeyCode::Char('v')));
+        assert_eq!(app.mode, CompareMode::Session);
+        app.handle_key(key(KeyCode::Char('v')));
+        assert_eq!(app.mode, CompareMode::Step);
+    }
+
+    #[test]
+    fn turn_mode_lists_the_turns_files_with_turn_totals() {
+        let mut app = turns_app();
+        app.set_playhead(3); // snapshot #4, last of turn 2
+        app.mode = CompareMode::Turn;
+
+        let files = app.files();
+        let rows: Vec<_> = files
+            .iter()
+            .map(|f| (f.path.to_str().unwrap(), f.added, f.removed))
+            .collect();
+        // a.rs: "1 TWO 3" -> "ONE TWO 3 4" is +2 -1. c.rs is another turn.
+        assert_eq!(rows, [("a.rs", 2, 1), ("b.rs", 1, 0)]);
+
+        let cur = app.current_diff().unwrap();
+        assert_eq!(cur.turn, Some((2, 3)));
+        assert_eq!(cur.mode, CompareMode::Turn);
+        assert_eq!((cur.diff.added, cur.diff.removed), (2, 1));
+
+        // The other file of the turn, picked with ↓.
+        app.select_next();
+        assert_eq!(app.current_diff().unwrap().path, PathBuf::from("b.rs"));
+        app.select_next(); // c.rs is not listed: stays on the last row
+        assert_eq!(app.selected, 1);
+
+        // In step mode the same playhead shows all files so far and only the
+        // last snapshot's change.
+        app.mode = CompareMode::Step;
+        app.selected = 0;
+        assert_eq!(app.files().len(), 2);
+        assert_eq!(app.current_diff().unwrap().diff.added, 1);
+    }
+
+    #[test]
+    fn turn_mode_is_the_turn_so_far() {
+        let mut app = turns_app();
+        app.mode = CompareMode::Turn;
+        app.set_playhead(1); // first snapshot of turn 2: only b.rs touched
+        let rows: Vec<_> = app.files().iter().map(|f| f.path.clone()).collect();
+        assert_eq!(rows, [PathBuf::from("b.rs")]);
+        app.set_playhead(2); // a.rs joins, with only "4" added so far
+        let files = app.files();
+        assert_eq!(files[0].path, PathBuf::from("a.rs"));
+        assert_eq!((files[0].added, files[0].removed), (1, 0));
+    }
+
+    #[test]
+    fn brackets_jump_between_turns_pausing_and_resuming_live() {
+        let mut app = turns_app();
+        assert!(app.live && app.playhead == 4);
+
+        app.handle_key(key(KeyCode::Char('['))); // last snapshot of turn 2
+        assert_eq!((app.playhead, app.live), (3, false));
+        app.handle_key(key(KeyCode::Char('['))); // turn 1
+        assert_eq!(app.playhead, 0);
+        app.handle_key(key(KeyCode::Char('['))); // no turn before: stays
+        assert_eq!(app.playhead, 0);
+
+        app.handle_key(key(KeyCode::Char(']'))); // last of turn 2, not newest
+        assert_eq!((app.playhead, app.live), (3, false));
+        app.handle_key(key(KeyCode::Char(']'))); // the newest: live again
+        assert_eq!((app.playhead, app.live), (4, true));
+        app.handle_key(key(KeyCode::Char(']'))); // nothing newer
+        assert_eq!((app.playhead, app.live), (4, true));
+    }
+
+    #[test]
+    fn brackets_from_the_middle_of_a_turn() {
+        let mut app = turns_app();
+        app.set_playhead(2); // middle of turn 2
+        app.handle_key(key(KeyCode::Char(']')));
+        assert_eq!(app.playhead, 4); // turn 3 is the last turn: newest
+        app.set_playhead(2);
+        app.handle_key(key(KeyCode::Char('[')));
+        assert_eq!(app.playhead, 0);
+        // Selection and scroll reset like any playhead move.
+        assert_eq!((app.selected, app.scroll), (0, 0));
+    }
+
+    #[test]
+    fn brackets_with_no_snapshots_do_nothing() {
+        let mut app = App::loading(PathBuf::from("/proj"));
+        app.handle_key(key(KeyCode::Char('[')));
+        app.handle_key(key(KeyCode::Char(']')));
+        assert!(app.live);
+        assert_eq!(app.turn_position(), None);
+    }
+
+    #[test]
+    fn editing_shows_while_the_newest_snapshot_is_younger_than_the_gap() {
+        let mut app = turns_app(); // newest snapshot is 570 s old
+        assert!(!app.is_editing());
+        assert!(!app.tick());
+
+        // A snapshot from one second ago: the turn is still in progress.
+        let now = chrono::Local::now();
+        app.history.snapshots.last_mut().unwrap().time = now - chrono::TimeDelta::seconds(1);
+        assert!(app.is_editing());
+        assert!(app.tick()); // it just switched on: redraw
+        assert!(!app.tick()); // no change since
+
+        // Paused: never "editing".
+        app.live = false;
+        assert!(!app.is_editing());
+        assert!(app.tick()); // switched off: redraw
+        app.live = true;
+
+        // Once the gap has passed it switches off by itself.
+        app.history.snapshots.last_mut().unwrap().time = now - chrono::TimeDelta::seconds(5);
+        assert!(!app.is_editing());
+        // A clock that went backwards is not "editing" and doesn't panic.
+        app.history.snapshots.last_mut().unwrap().time = now + chrono::TimeDelta::seconds(500);
+        assert!(!app.is_editing());
     }
 }

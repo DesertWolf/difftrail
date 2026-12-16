@@ -101,10 +101,13 @@ fn draw_timeline(frame: &mut Frame, area: Rect, app: &App) {
 
     // Line 1: one coloured tick per snapshot (or bucket), blank for gaps.
     // `timeline_ticks` does the maths; we only turn its answer into Spans.
+    let turn = app.playhead_turn();
     let ticks = timeline_ticks(
         &app.history.snapshots,
         app.playhead,
         ticks_row.width as usize,
+        app.turn_gap,
+        turn.map(|t| (t.first, t.last)),
     );
     let spans: Vec<Span> = ticks
         .iter()
@@ -116,8 +119,14 @@ fn draw_timeline(frame: &mut Frame, area: Rect, app: &App) {
                     ChangeKind::Modified => YELLOW,
                     ChangeKind::Deleted => RED,
                 };
+                // The playhead's turn is underlined; the playhead itself is
+                // reversed (colours swapped) with a heavier glyph.
+                let color = if t.in_turn {
+                    color.add_modifier(Modifier::UNDERLINED)
+                } else {
+                    color
+                };
                 if t.is_playhead {
-                    // Reversed colours + a heavier glyph make the playhead pop.
                     Span::styled("┃", color.add_modifier(Modifier::REVERSED))
                 } else {
                     Span::styled("│", color)
@@ -131,18 +140,35 @@ fn draw_timeline(frame: &mut Frame, area: Rect, app: &App) {
     // the left text can be shortened to leave room for it.
     let newer = app.newer_count();
     let (badge_text, badge_style) = if app.live {
-        ("● LIVE".to_string(), GREEN)
+        // "… editing": the newest turn is still in progress.
+        let text = if app.is_editing() {
+            "● LIVE … editing"
+        } else {
+            "● LIVE"
+        };
+        (text.to_string(), GREEN)
     } else if newer > 0 {
         (format!("‖ PAUSED · {newer} new →"), YELLOW)
     } else {
         ("‖ PAUSED".to_string(), YELLOW)
     };
     let room = (info_row.width as usize).saturating_sub(badge_text.chars().count() + 2);
+    // "turn 3/5 · 4 files · +23 -7" for the playhead's turn so far.
+    let turn_info = match (app.turn_position(), app.turn_summary()) {
+        (Some((n, total)), Some(summary)) => Some(format!(
+            "turn {n}/{total} · {} files · +{} -{}",
+            summary.files.len(),
+            summary.added,
+            summary.removed
+        )),
+        _ => None,
+    };
     let left = match app.playhead_snapshot() {
         Some(snap) => position_text(
             snap.id,
             app.history.snapshots.len(),
             &snap.time.format("%H:%M:%S").to_string(),
+            turn_info.as_deref(),
             &snap.path.display().to_string(),
             room,
         ),
@@ -155,19 +181,48 @@ fn draw_timeline(frame: &mut Frame, area: Rect, app: &App) {
     );
 }
 
-// "#3/6 · 22:15:21 · src/a.txt", dropping the time and then shortening the
-// path as `room` gets small.
-pub fn position_text(id: usize, total: usize, time: &str, path: &str, room: usize) -> String {
-    let full_prefix = format!("#{id}/{total} · {time} · ");
-    let short_prefix = format!("#{id}/{total} · ");
-    // Keep at least 12 columns for the path before giving something else up.
-    for prefix in [&full_prefix, &short_prefix] {
-        let path_room = room.saturating_sub(prefix.chars().count());
-        if path_room >= 12 {
-            return format!("{prefix}{}", shorten_path(path, path_room));
+// "#3/6 · 22:15:21 · turn 2/3 · 4 files · +23 -7 · src/a.txt". When there is
+// not enough `room` we give things up in order: first the path is shortened
+// (down to 12 columns), then it is dropped, then the time, then the turn info.
+pub fn position_text(
+    id: usize,
+    total: usize,
+    time: &str,
+    turn: Option<&str>,
+    path: &str,
+    room: usize,
+) -> String {
+    let at = format!("#{id}/{total}");
+    let fits = |text: &str| text.chars().count() <= room;
+    // Pieces joined with " · "; empty ones are left out.
+    let join = |parts: &[&str]| {
+        parts
+            .iter()
+            .filter(|p| !p.is_empty())
+            .copied()
+            .collect::<Vec<_>>()
+            .join(" · ")
+    };
+    let turn = turn.unwrap_or("");
+
+    // 1. Everything, with the path shortened to what is left (at least 12).
+    let without_path = join(&[&at, time, turn]);
+    let path_room = room.saturating_sub(without_path.chars().count() + 3);
+    if path_room >= 12 {
+        return format!("{without_path} · {}", shorten_path(path, path_room));
+    }
+    // 2..4. Drop the path, then the time, then the turn info.
+    for candidate in [
+        without_path,
+        join(&[&at, turn]),
+        join(&[&at, time]),
+        at.clone(),
+    ] {
+        if fits(&candidate) {
+            return candidate;
         }
     }
-    format!("#{id}/{total}")
+    at
 }
 
 fn draw_file_list(frame: &mut Frame, area: Rect, app: &App, files: &[FileEntry]) {
@@ -263,9 +318,11 @@ fn draw_diff(frame: &mut Frame, area: Rect, app: &App) {
 
     // Title: `path · snapshot #id · kind [mode]`, with the path shortened to
     // whatever room the pane has.
-    let mode_tag = match current.mode {
-        CompareMode::Step => "[step]",
-        CompareMode::Session => "[session]",
+    let mode_tag = match (current.mode, current.turn) {
+        (CompareMode::Step, _) => "[step]".to_string(),
+        (CompareMode::Session, _) => "[session]".to_string(),
+        (CompareMode::Turn, Some((n, total))) => format!("[turn {n}/{total}]"),
+        (CompareMode::Turn, None) => "[turn]".to_string(),
     };
     let rest = format!(
         " · snapshot #{} · {} {mode_tag} ",
@@ -319,9 +376,10 @@ const HINTS: &[(u8, &str)] = &[
     (4, "↑↓ file"),
     (3, "←→ time"),
     (5, "L live"),
-    (6, "v mode"),
-    (7, "j/k scroll"),
-    (8, "Tab files"),
+    (6, "[ ] turn"),
+    (7, "v mode"),
+    (8, "j/k scroll"),
+    (9, "Tab files"),
     (2, "? help"),
     (1, "q quit"),
 ];
@@ -335,6 +393,7 @@ const HINT_SEPARATOR: &str = "  ";
 // The first number is which left-hand text to use, the second is the hint
 // cutoff (hints with a priority number above it are hidden).
 const STEPS: &[(usize, u8)] = &[
+    (0, 9),
     (0, 8),
     (0, 7),
     (0, 6),
@@ -392,7 +451,7 @@ pub fn status_line(root: &Path, snapshots: usize, width: usize, narrow: bool) ->
         }
     }
     // Hints only, as many as fit; then bare `q quit`; then nothing.
-    for cutoff in (1..=8).rev() {
+    for cutoff in (1..=9).rev() {
         let hints = hints_for(cutoff);
         if fits(&hints) {
             return hints;
@@ -438,7 +497,8 @@ const HELP: &[(&str, &str)] = &[
     ("j  k", "scroll the diff down / up"),
     ("PgDn  PgUp", "scroll the diff by 10"),
     ("g", "scroll to the top"),
-    ("v", "compare: step <-> session"),
+    ("[  ]", "previous / next turn (its last snapshot)"),
+    ("v", "compare mode: step, turn, session"),
     ("Tab", "show / hide the file list (narrow)"),
     ("?", "this help"),
     ("q  Esc  Ctrl+C", "quit"),
@@ -581,11 +641,33 @@ mod tests {
 
     #[test]
     fn position_text_degrades_gracefully() {
-        let full = position_text(3, 6, "22:15:21", "src/a.txt", 60);
-        assert_eq!(full, "#3/6 · 22:15:21 · src/a.txt");
-        let no_time = position_text(3, 6, "22:15:21", "src/deeply/nested/a.txt", 25);
-        assert_eq!(no_time, "#3/6 · …/nested/a.txt");
-        assert_eq!(position_text(3, 6, "22:15:21", "src/a.txt", 5), "#3/6");
+        let turn = Some("turn 2/5 · 4 files · +23 -7");
+        let all = position_text(3, 6, "22:15:21", turn, "src/a.txt", 100);
+        assert_eq!(
+            all,
+            "#3/6 · 22:15:21 · turn 2/5 · 4 files · +23 -7 · src/a.txt"
+        );
+        // Less room: the path is shortened from the left first...
+        let tight = position_text(3, 6, "22:15:21", turn, "src/deeply/nested/a.txt", 63);
+        assert!(tight.ends_with(" · …/nested/a.txt"), "{tight}");
+        // ...then dropped, then the time, then the turn info.
+        let no_path = position_text(3, 6, "22:15:21", turn, "src/a.txt", 50);
+        assert_eq!(no_path, "#3/6 · 22:15:21 · turn 2/5 · 4 files · +23 -7");
+        let no_time = position_text(3, 6, "22:15:21", turn, "src/a.txt", 40);
+        assert_eq!(no_time, "#3/6 · turn 2/5 · 4 files · +23 -7");
+        assert_eq!(
+            position_text(3, 6, "22:15:21", turn, "src/a.txt", 10),
+            "#3/6"
+        );
+        // Without turn info (no snapshots to group) it is the old layout.
+        assert_eq!(
+            position_text(3, 6, "22:15:21", None, "src/a.txt", 60),
+            "#3/6 · 22:15:21 · src/a.txt"
+        );
+        for room in 0..120 {
+            let text = position_text(3, 6, "22:15:21", turn, "src/deeply/nested/a.txt", room);
+            assert!(text.chars().count() <= room.max(4), "{room}: {text}");
+        }
     }
 
     #[test]
@@ -661,14 +743,18 @@ mod tests {
         assert!(screen.contains("+four"));
         // Timeline: ticks (blank gaps before #4 and #6), info line, badge.
         assert!(screen.contains("││┃ ││ │"), "ticks with gaps:\n{screen}");
-        assert!(screen.contains("#3/6 · 22:15:21 · src/a.txt"));
+        assert!(
+            screen.contains("#3/6 · 22:15:21 · turn 1/3 · 2 files · +3 -1 · src/a.txt"),
+            "{screen}"
+        );
         assert!(screen.contains("‖ PAUSED · 3 new →"));
     }
 
     #[test]
     fn session_mode_shows_in_the_title() {
         let mut app = fake_app();
-        press(&mut app, KeyCode::Char('v'));
+        press(&mut app, KeyCode::Char('v')); // step -> turn
+        press(&mut app, KeyCode::Char('v')); // turn -> session
         let screen = render(&app, 100, 24);
         assert!(
             screen.contains("snapshot #3 · modified [session]"),
@@ -791,7 +877,8 @@ mod tests {
             "first snapshot",
             "back to live",
             "scroll the diff down",
-            "compare: step <-> session",
+            "compare mode: step, turn, session",
+            "previous / next turn",
             "show / hide the file list",
             "quit",
             "press any key to close",
@@ -819,7 +906,9 @@ mod tests {
             render(&app, 90, 24),
             render(&app, 60, 20),
         ];
-        press(&mut app, KeyCode::Char('v'));
+        press(&mut app, KeyCode::Char('v')); // turn mode
+        screens.push(render(&app, 100, 24));
+        press(&mut app, KeyCode::Char('v')); // session mode
         press(&mut app, KeyCode::Tab);
         screens.push(render(&app, 60, 20));
         press(&mut app, KeyCode::Tab);
@@ -841,5 +930,86 @@ mod tests {
                 );
             }
         }
+    }
+
+    // 8 snapshots in 3 turns: indexes 0-2 | 3-5 | 6-7 (seconds 0,1,2 |
+    // 10,11,12 | 30,31). Playhead on index 4 (#5), in turn 2.
+    fn turns_frame_app() -> App {
+        use chrono::{Local, TimeDelta, TimeZone};
+        let mut h = History::new();
+        h.set_baseline(PathBuf::from("src/a.rs"), "fn a() {}\n".into());
+        h.set_baseline(PathBuf::from("README.md"), "# Rewind\n".into());
+        let rec = |h: &mut History, path: &str, text: &str| {
+            h.record(Path::new(path), Some(text.to_string()));
+        };
+        rec(&mut h, "src/a.rs", "fn a() {}\nfn b() {}\n"); // 1  turn 1
+        rec(&mut h, "README.md", "# Rewind\nA time machine.\n"); // 2
+        rec(&mut h, "src/a.rs", "fn a() {}\nfn b() {}\nfn c() {}\n"); // 3
+        rec(&mut h, "src/b.rs", "pub fn hello() {}\n"); // 4  turn 2
+        rec(&mut h, "src/a.rs", "fn a() { 1 }\nfn b() {}\nfn c() {}\n"); // 5
+        rec(&mut h, "src/b.rs", "pub fn hello() {}\npub fn bye() {}\n"); // 6
+        rec(&mut h, "README.md", "# Rewind\nA time machine.\nUsage.\n"); // 7  turn 3
+        rec(&mut h, "src/c.rs", "// c\n"); // 8
+        let secs = [0, 1, 2, 10, 11, 12, 30, 31];
+        for (snap, s) in h.snapshots.iter_mut().zip(secs) {
+            snap.time =
+                Local.with_ymd_and_hms(2026, 12, 15, 22, 15, 19).unwrap() + TimeDelta::seconds(s);
+        }
+        let mut app = App::new(PathBuf::from("/proj"), h);
+        app.set_playhead(4);
+        app.live = false;
+        app.mode = crate::app::CompareMode::Turn;
+        app
+    }
+
+    #[test]
+    fn turn_mode_frame_100x24() {
+        use ratatui::style::Modifier;
+        let app = turns_frame_app();
+        let screen = render(&app, 100, 24);
+        println!("{screen}");
+
+        // Only the files touched in turn 2 so far (#4, #5): a.rs and b.rs.
+        assert!(screen.contains(">● src/a.rs +1 -1"), "{screen}");
+        assert!(screen.contains("src/b.rs +1 -0"));
+        assert!(!screen.contains("README.md +"), "{screen}");
+        assert!(!screen.contains("c.rs +"));
+        // Title and info line.
+        assert!(screen.contains("src/a.rs · snapshot #5 · modified [turn 2/3]"));
+        assert!(screen.contains("#5/8 · 22:15:30 · turn 2/3 · 2 files · +2 -1 · src/a.rs"));
+        assert!(screen.contains("‖ PAUSED · 3 new →"));
+        // Ticks: turn 1, gap, turn 2 (playhead on its 2nd tick), gap, turn 3.
+        assert!(screen.contains("│││ │┃│ ││"), "{screen}");
+
+        // The ticks of the playhead's turn (and only those) are underlined.
+        let mut terminal = Terminal::new(TestBackend::new(100, 24)).unwrap();
+        terminal.draw(|f| draw(f, &app)).unwrap();
+        let buf = terminal.backend().buffer();
+        let tick_row = 24 - 3; // the row above the info line and the status bar
+        let underlined: Vec<u16> = (0..100)
+            .filter(|&x| buf[(x, tick_row)].modifier.contains(Modifier::UNDERLINED))
+            .collect();
+        println!("underlined tick columns: {underlined:?}");
+        assert_eq!(underlined, [4, 5, 6]);
+        let reversed: Vec<u16> = (0..100)
+            .filter(|&x| buf[(x, tick_row)].modifier.contains(Modifier::REVERSED))
+            .collect();
+        assert_eq!(reversed, [5]);
+    }
+
+    #[test]
+    fn live_badge_says_editing_only_while_the_turn_is_in_progress() {
+        let mut app = App::new(PathBuf::from("/proj"), History::new());
+        app.apply(WatchMsg::Changed("a.txt".into(), Some("1\n".into())));
+        // The snapshot was just made: the turn is in progress.
+        let screen = render(&app, 100, 24);
+        assert!(screen.contains("● LIVE … editing"), "{screen}");
+        // With a 1 ms gap it is over almost immediately.
+        let mut app = app.with_turn_gap(std::time::Duration::from_millis(1));
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        app.tick();
+        let screen = render(&app, 100, 24);
+        assert!(screen.contains("● LIVE"));
+        assert!(!screen.contains("editing"), "{screen}");
     }
 }
