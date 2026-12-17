@@ -401,6 +401,8 @@ fn draw_diff(frame: &mut Frame, area: Rect, app: &App) {
         ""
     };
     let restored = match current.restored_from {
+        // id 0 means the launch version, which has no snapshot of its own.
+        Some(0) => " · restored from start".to_string(),
         Some(id) => format!(" · restored from #{id}"),
         None => String::new(),
     };
@@ -604,8 +606,10 @@ const HELP: &[(&str, &str)] = &[
     ("v", "compare mode: step, turn, session"),
     ("m  M", "mark file / whole turn reviewed (✓)"),
     ("n  !", "next unreviewed / flagged (!) file"),
-    ("d", "dismiss this file's flags (until it changes)"),
-    ("r", "restore this file to the playhead"),
+    (
+        "d  r",
+        "dismiss this file's flags / restore it to the playhead",
+    ),
     ("Tab", "show / hide the file list (narrow)"),
     ("?", "this help"),
     ("q  Esc  Ctrl+C", "quit"),
@@ -700,14 +704,21 @@ fn draw_help(frame: &mut Frame, area: Rect, app: &App) {
 // The confirmation popup for `r` (restore), drawn like `draw_help`: cleared
 // and centered, sized to fit its own (usually short) text.
 fn draw_restore_confirm(frame: &mut Frame, area: Rect, app: &App, pending: &PendingRestore) {
-    let time = app
-        .history
-        .get(pending.from_id)
-        .map(|s| s.time.format("%H:%M:%S").to_string())
-        .unwrap_or_default();
+    // id 0 is the launch version, which has no snapshot (and so no time) of
+    // its own; see the comment on `PendingRestore::from_id`.
+    let restore_line = if pending.from_id == 0 {
+        "restore to launch version".to_string()
+    } else {
+        let time = app
+            .history
+            .get(pending.from_id)
+            .map(|s| s.time.format("%H:%M:%S").to_string())
+            .unwrap_or_default();
+        format!("restore to #{} ({time})", pending.from_id)
+    };
     let mut lines = vec![
         Line::from(pending.path.display().to_string()),
-        Line::from(format!("restore to #{} ({time})", pending.from_id)),
+        Line::from(restore_line),
         Line::from(pending.what.clone()),
     ];
     // The AI may still be mid-edit: warn that it could overwrite this.
@@ -718,7 +729,16 @@ fn draw_restore_confirm(frame: &mut Frame, area: Rect, app: &App, pending: &Pend
         )));
     }
 
-    let want_w = lines.iter().map(|l| l.width()).max().unwrap_or(0) as u16 + 4;
+    let title = " Restore ";
+    let footer = " y restore · any other key cancels ";
+    // The title and the footer sit ON the border line itself (no padding of
+    // their own), so they only need 2 extra columns for the border's corners.
+    // The content lines get 4 (2 border + 1 padding each side), matching
+    // `draw_help`. A short path must not shrink the box below the footer,
+    // or "any other key cancels" gets cut off and looks like only `y` works.
+    let content_w = lines.iter().map(|l| l.width()).max().unwrap_or(0) as u16 + 4;
+    let chrome_w = title.chars().count().max(footer.chars().count()) as u16 + 2;
+    let want_w = content_w.max(chrome_w);
     let want_h = lines.len() as u16 + 2;
     let w = want_w.min(area.width);
     let h = want_h.min(area.height);
@@ -730,11 +750,7 @@ fn draw_restore_confirm(frame: &mut Frame, area: Rect, app: &App, pending: &Pend
     );
     frame.render_widget(Clear, popup);
     frame.render_widget(
-        Paragraph::new(lines).block(
-            Block::bordered()
-                .title(" Restore ")
-                .title_bottom(" y restore · any other key cancels "),
-        ),
+        Paragraph::new(lines).block(Block::bordered().title(title).title_bottom(footer)),
         popup,
     );
 }
@@ -1421,7 +1437,7 @@ mod tests {
     fn the_help_shows_the_size_of_saved_history_or_that_nothing_is_saved() {
         let mut app = App::new(PathBuf::from("/proj"), History::new());
         press(&mut app, KeyCode::Char('?'));
-        let screen = render(&app, 100, 25);
+        let screen = render(&app, 100, 24);
         assert!(screen.contains("Not saved (--no-save)"), "{screen}");
 
         let root = crate::git::tests::temp("ui-help-size");
@@ -1430,14 +1446,14 @@ mod tests {
         let (saver, _) = crate::store::Saver::fresh(&store, meta, 200_000_000).unwrap();
         app.saved = Some(saver.info());
         saver.finish();
-        let screen = render(&app, 100, 25);
+        let screen = render(&app, 100, 24);
         println!("{screen}");
         assert!(screen.contains("Saved in .rewind/:"), "{screen}");
         assert!(
             screen.contains("of 200.0 MB (--max-history-mb)"),
             "{screen}"
         );
-        // The whole popup, including its close hint, fits a 25-row screen.
+        // The whole popup, including its close hint, fits a 24-row screen.
         assert!(screen.contains("press any key to close"));
     }
 
@@ -1458,6 +1474,23 @@ mod tests {
         assert!(screen.contains("+1 -1 lines"));
         assert!(screen.contains("y restore"));
         assert_eq!(screen.lines().count(), 20);
+    }
+
+    #[test]
+    fn restore_popup_with_a_short_path_still_shows_the_whole_footer() {
+        // A short path alone would make a narrower box than the bottom hint
+        // needs; the box must still widen to fit "any other key cancels".
+        let mut app = App::new(PathBuf::from("/proj"), History::new());
+        app.history.record(Path::new("a.txt"), Some("x\n".into()));
+        app.pending_restore = Some(PendingRestore {
+            path: PathBuf::from("a.txt"),
+            from_id: 1,
+            target: "y\n".to_string(),
+            what: "overwrite".to_string(),
+        });
+        let screen = render(&app, 80, 20);
+        println!("{screen}");
+        assert!(screen.contains("any other key cancels"), "{screen}");
     }
 
     #[test]

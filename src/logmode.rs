@@ -170,7 +170,12 @@ fn print_snapshot(history: &History, id: usize, show_diff: bool) {
         if snap.offline { " (while closed)" } else { "" }
     );
     if let Some(from) = snap.restored_from {
-        println!("  restored from #{from}");
+        // id 0 means the launch version, which has no snapshot of its own.
+        if from == 0 {
+            println!("  restored from start");
+        } else {
+            println!("  restored from #{from}");
+        }
     }
     let deleted = before.is_some() && snap.contents.is_none();
     for risk in crate::risk::assess(&snap.path, &d, deleted) {

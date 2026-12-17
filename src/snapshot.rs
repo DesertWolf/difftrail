@@ -52,7 +52,10 @@ pub struct Snapshot {
     pub offline: bool,
     // `Some(id)` if this snapshot was made by pressing `r` to restore the
     // file to an earlier snapshot (or undelete it): which snapshot it was
-    // restored from. `None` for an ordinary change.
+    // restored from. `Some(0)` is special: snapshot ids start at 1, so 0
+    // can't be a real one; it means "restored to the launch version" (what
+    // was on disk when Rewind started), which has no snapshot of its own.
+    // `None` means an ordinary change.
     pub restored_from: Option<usize>,
 }
 
@@ -236,14 +239,20 @@ impl History {
     // its text and which snapshot it came from. Walks backward from `upto_id`
     // for the newest snapshot of this path that still has contents, so a
     // deleted file finds its last version before the delete (an "undelete").
-    // `None` means there is nothing to restore: no snapshot of this path, up
-    // to here, has any contents.
+    // If no snapshot of this path has ever had contents (it was there when
+    // Rewind started and the very first thing that happened to it was a
+    // delete, with no edit recorded in between), fall back to what was on
+    // disk at launch (`start_of`), using id 0 to mean "the launch version"
+    // (see the comment on `Snapshot::restored_from`). `None` means there is
+    // truly nothing to restore: the file never existed, before or after.
     pub fn restore_candidate(&self, path: &Path, upto_id: usize) -> Option<(&str, usize)> {
-        self.upto(upto_id)
+        let from_snapshot = self
+            .upto(upto_id)
             .iter()
             .rev()
             .find(|s| s.path == path && s.contents.is_some())
-            .map(|s| (s.contents.as_deref().unwrap(), s.id))
+            .map(|s| (s.contents.as_deref().unwrap(), s.id));
+        from_snapshot.or_else(|| self.start_of(path).map(|text| (text, 0)))
     }
 
     // The contents of this snapshot's file just before the snapshot, or None
@@ -294,11 +303,12 @@ impl History {
     }
 
     // Like `record`, for a file put back by `r` (restore). `from_id` is the
-    // snapshot it was restored from, remembered on the new snapshot so the
-    // diff header and timeline can say where it came from. Dedupes just like
-    // `record`: if the file already has these contents, nothing is added (so
-    // the watcher noticing the same write afterwards never makes a second
-    // snapshot for one restore).
+    // snapshot it was restored from (0 for the launch version, see
+    // `restore_candidate` and `Snapshot::restored_from`), remembered on the
+    // new snapshot so the diff header and timeline can say where it came
+    // from. Dedupes just like `record`: if the file already has these
+    // contents, nothing is added (so the watcher noticing the same write
+    // afterwards never makes a second snapshot for one restore).
     pub fn record_restore(
         &mut self,
         path: &Path,
@@ -565,6 +575,18 @@ mod tests {
     }
 
     #[test]
+    fn restore_candidate_falls_back_to_the_launch_version() {
+        let mut h = History::new();
+        h.set_start(p("a.txt"), "launch".into());
+        h.finish_baseline(BaselineSource::Start);
+        // Deleted right away: no snapshot of this path ever had contents.
+        h.record(&p("a.txt"), None); // 1
+        assert_eq!(h.restore_candidate(&p("a.txt"), 1), Some(("launch", 0)));
+        // A file that never existed at all, even at launch: still nothing.
+        assert_eq!(h.restore_candidate(&p("ghost.txt"), 1), None);
+    }
+
+    #[test]
     fn record_restore_sets_restored_from_and_dedupes_like_record() {
         let mut h = History::new();
         h.record(&p("a.txt"), Some("one".into())); // 1
@@ -582,5 +604,18 @@ mod tests {
         );
         assert!(h.record(&p("a.txt"), Some("one".into())).is_none());
         assert_eq!(h.snapshots.len(), 3);
+    }
+
+    #[test]
+    fn record_restore_accepts_from_id_zero_for_the_launch_version() {
+        let mut h = History::new();
+        h.set_start(p("a.txt"), "launch".into());
+        h.finish_baseline(BaselineSource::Start);
+        h.record(&p("a.txt"), None); // 1: deleted, no snapshot ever had contents
+        let snap = h
+            .record_restore(&p("a.txt"), Some("launch".into()), 0)
+            .unwrap();
+        assert_eq!(snap.restored_from, Some(0));
+        assert_eq!(snap.kind, ChangeKind::Created);
     }
 }

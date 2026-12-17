@@ -89,13 +89,24 @@ pub struct Notice {
 pub struct PendingRestore {
     pub path: PathBuf,
     // The snapshot the text below came from (for "restore to #12" and, once
-    // written, the new snapshot's `restored_from`).
+    // written, the new snapshot's `restored_from`). 0 means the file's
+    // launch version, which has no snapshot of its own (see
+    // `History::restore_candidate`).
     pub from_id: usize,
     pub target: String,
     // What this would do, already worked out: "+5 -12 lines", "re-create
     // deleted file", or "overwrite" (the current file couldn't be read to
     // compare, e.g. it's binary).
     pub what: String,
+}
+
+// "#12", or "the launch version" for the special id 0 (see `PendingRestore`).
+fn version_label(from_id: usize) -> String {
+    if from_id == 0 {
+        "the launch version".to_string()
+    } else {
+        format!("#{from_id}")
+    }
 }
 
 // What the right-hand pane shows.
@@ -705,7 +716,7 @@ impl App {
         };
         let what = match restore::read(&self.root, &path) {
             OnDisk::Text(current) if current == target => {
-                self.set_notice(format!("already matches #{from_id}"), false);
+                self.set_notice(format!("already matches {}", version_label(from_id)), false);
                 return;
             }
             OnDisk::Text(current) => {
@@ -1843,6 +1854,29 @@ mod tests {
         let snap = app.history.snapshots.last().unwrap();
         assert_eq!(snap.kind, ChangeKind::Created);
         assert_eq!(snap.restored_from, Some(2));
+    }
+
+    #[test]
+    fn restore_undeletes_the_launch_version_when_there_was_never_a_snapshot_with_contents() {
+        let root = crate::git::tests::temp("restore-undelete-launch");
+        let mut h = History::new();
+        h.set_start(PathBuf::from("a.txt"), "launch\n".into());
+        h.finish_baseline(crate::snapshot::BaselineSource::Start);
+        // Deleted right away: the only snapshot of a.txt is the delete
+        // itself, so there is no snapshot id to undelete to, only the
+        // launch version.
+        h.record(Path::new("a.txt"), None); // #1
+        let mut app = App::new(root.clone(), h); // the file is really gone too
+        app.handle_key(key(KeyCode::Char('r')));
+        let pending = app.pending_restore.as_ref().unwrap();
+        assert_eq!(pending.from_id, 0);
+        assert_eq!(pending.target, "launch\n");
+        assert_eq!(pending.what, "re-create deleted file");
+        app.handle_key(key(KeyCode::Char('y')));
+        assert_eq!(fs::read_to_string(root.join("a.txt")).unwrap(), "launch\n");
+        let snap = app.history.snapshots.last().unwrap();
+        assert_eq!(snap.kind, ChangeKind::Created);
+        assert_eq!(snap.restored_from, Some(0));
     }
 
     #[test]
