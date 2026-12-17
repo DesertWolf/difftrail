@@ -92,7 +92,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 logmode::print_help();
                 return Ok(());
             }
-            "--version" | "-V" => {
+            // Forgiving on purpose: people try -v, -version and `version` too.
+            // (A folder literally named "version" can still be watched as
+            // `./version`.)
+            "--version" | "-V" | "-v" | "-version" | "version" => {
                 logmode::print_version();
                 return Ok(());
             }
