@@ -1,9 +1,9 @@
-// Rewind: watch a folder, record real changes as snapshots, show diffs.
+// difftrail: watch a folder, record real changes as snapshots, show diffs.
 // Default is a full-screen terminal UI (ratatui); `--log` prints to stdout.
 // `--turn-gap <seconds>` sets how long a pause starts a new turn (default 3).
 // `--baseline auto|git|start` picks what session mode compares against.
 //
-// History is saved in `.rewind/` inside the watched folder, and the newest
+// History is saved in `.difftrail/` inside the watched folder, and the newest
 // saved session is resumed at startup:
 //   --new               start a fresh session instead of resuming
 //   --no-save           keep everything in memory, write nothing
@@ -126,7 +126,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             // `args.next()` takes the word after the flag.
             "--debug-log" => debug_log = Some(args.next().ok_or("--debug-log needs a file name")?),
             _ if arg.starts_with('-') => {
-                return Err(format!("unknown option '{arg}' (see rewind --help)").into());
+                return Err(format!("unknown option '{arg}' (see difftrail --help)").into());
             }
             _ if path_arg.is_none() => path_arg = Some(arg),
             _ => return Err(format!("only one folder can be watched, got '{arg}' too").into()),
@@ -295,7 +295,7 @@ fn shutdown(stop: &AtomicBool, worker: JoinHandle<()>) {
 
 // The full-screen UI. Each pass of the loop: wait up to 50ms for a key,
 // drain every message the worker has sent, and redraw only if something
-// changed (the `dirty` flag), so an idle Rewind uses almost no CPU.
+// changed (the `dirty` flag), so an idle difftrail uses almost no CPU.
 fn run_tui(
     terminal: &mut DefaultTerminal,
     app: &mut App,

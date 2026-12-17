@@ -1,9 +1,9 @@
-# Rewind
+# difftrail
 
 **A live, scrubbable timeline of everything your AI coding partner changes.**
 
-Rewind sits in a terminal next to Claude Code, opencode, Warp AI, Cursor or
-any other agent. Every time a file really changes, Rewind saves a snapshot and
+difftrail sits in a terminal next to Claude Code, opencode, Warp AI, Cursor or
+any other agent. Every time a file really changes, difftrail saves a snapshot and
 shows you the diff. Watch the edits roll in live, or scrub back through the
 session like a video to see exactly what happened, when, and in what order.
 Tick off what you've reviewed, get warned about risky changes, and put any file
@@ -12,7 +12,7 @@ Tick off what you've reviewed, get warned about risky changes, and put any file
 <!--
   DEMO GIF GOES HERE. Record one (see docs/recording-a-demo.md), save it as
   docs/demo.gif, then replace this comment with:
-  ![Rewind showing an AI agent's edits live](docs/demo.gif)
+  ![difftrail showing an AI agent's edits live](docs/demo.gif)
 -->
 
 - **Live view**: diffs appear as the AI saves files, no git commands needed.
@@ -31,52 +31,50 @@ Tick off what you've reviewed, get warned about risky changes, and put any file
 **macOS (Homebrew)**
 
 ```sh
-brew install DesertWolf/tap/rewind
+brew install DesertWolf/tap/difftrail
 ```
 
-Use the full name for updates too: `brew upgrade DesertWolf/tap/rewind`.
-(Homebrew has an unrelated app also called "rewind", so a plain
-`brew upgrade rewind` picks that one and fails.)
+Update later with `brew upgrade difftrail`.
 
 **macOS or Linux (install script)**
 
 ```sh
-curl --proto '=https' --tlsv1.2 -LsSf https://github.com/DesertWolf/rewind/releases/latest/download/rewind-tui-installer.sh | sh
+curl --proto '=https' --tlsv1.2 -LsSf https://github.com/DesertWolf/difftrail/releases/latest/download/difftrail-installer.sh | sh
 ```
 
 **Debian / Ubuntu (.deb, x86_64)**
 
 ```sh
-curl -LO https://github.com/DesertWolf/rewind/releases/latest/download/rewind_amd64.deb
-sudo apt install ./rewind_amd64.deb
+curl -LO https://github.com/DesertWolf/difftrail/releases/latest/download/difftrail_amd64.deb
+sudo apt install ./difftrail_amd64.deb
 ```
 
 **Windows (PowerShell)**
 
 ```powershell
-powershell -ExecutionPolicy Bypass -c "irm https://github.com/DesertWolf/rewind/releases/latest/download/rewind-tui-installer.ps1 | iex"
+powershell -ExecutionPolicy Bypass -c "irm https://github.com/DesertWolf/difftrail/releases/latest/download/difftrail-installer.ps1 | iex"
 ```
 
-Or download `rewind-tui-x86_64-pc-windows-msvc.zip` from the
-[latest release](https://github.com/DesertWolf/rewind/releases/latest) and put
-`rewind.exe` somewhere on your `PATH`. Rewind works best in Windows Terminal.
+Or download `difftrail-x86_64-pc-windows-msvc.zip` from the
+[latest release](https://github.com/DesertWolf/difftrail/releases/latest) and put
+`difftrail.exe` somewhere on your `PATH`. difftrail works best in Windows Terminal.
 
 **From source (Rust)**
 
 ```sh
-cargo install --git https://github.com/DesertWolf/rewind
+cargo install --git https://github.com/DesertWolf/difftrail
 ```
 
-Every install method gives you the `rewind` command. Check it worked with
-`rewind --version`.
+Every install method gives you the `difftrail` command. Check it worked with
+`difftrail --version`.
 
 ## Quick start
 
-1. Open a terminal in your project and start Rewind:
+1. Open a terminal in your project and start difftrail:
 
    ```sh
    cd my-project
-   rewind
+   difftrail
    ```
 
 2. In another terminal (or your editor), start your AI agent as usual and ask
@@ -88,11 +86,11 @@ Every install method gives you the `rewind` command. Check it worked with
 5. Press `m` on each file you've checked, `!` to jump to anything flagged, and
    `?` for every key.
 
-In a git project, Rewind compares against your last commit, so you also see
+In a git project, difftrail compares against your last commit, so you also see
 what was already changed before you started. Otherwise it compares against the
-files as they were when Rewind started.
+files as they were when difftrail started.
 
-Not in the mood for a full-screen app? `rewind --log` prints each change to
+Not in the mood for a full-screen app? `difftrail --log` prints each change to
 the terminal instead.
 
 ## Keys
@@ -121,30 +119,32 @@ the terminal instead.
 ## Options
 
 ```sh
-rewind                    # watch the current folder
-rewind path/to/project    # watch another folder
+difftrail                    # watch the current folder
+difftrail path/to/project    # watch another folder
 ```
 
 | Option | What it does |
 | --- | --- |
 | `--log` | print changes to the terminal instead of the full-screen view |
 | `--no-diff` | (with `--log`) list changed files without diffs |
-| `--baseline auto\|git\|start` | compare against the last git commit, or the files when Rewind started |
+| `--baseline auto\|git\|start` | compare against the last git commit, or the files when difftrail started |
 | `--turn-gap <seconds>` | how long a pause starts a new "turn" (default 3) |
 | `--new` | start a fresh session instead of resuming the last one |
 | `--no-save` | keep history in memory only |
-| `--max-history-mb <n>` | cap the saved history in `.rewind/` (default 200) |
+| `--max-history-mb <n>` | cap the saved history in `.difftrail/` (default 200) |
 | `-h`, `--help` | list all options |
 | `-V`, `--version` | show the version |
 
-History is saved in a `.rewind/` folder inside the watched folder. Add
-`.rewind/` to your `.gitignore`.
+History is saved in a `.difftrail/` folder inside the watched folder. In a git
+project, difftrail adds it to `.git/info/exclude` so it never shows up in
+`git status`. To hide files from difftrail, list them in a `.difftrailignore`
+file (same format as `.gitignore`); everything in `.gitignore` is skipped too.
 
 ## How it works
 
 ### Turns
 
-AI agents work in bursts: edit, edit, edit, pause, think, edit again. Rewind
+AI agents work in bursts: edit, edit, edit, pause, think, edit again. difftrail
 starts a new **turn** after a short pause (3 seconds by default,
 `--turn-gap` to change it), so each turn is roughly one step of the AI's work.
 `[` and `]` jump between turns, and `v` switches the diff between "this
@@ -159,7 +159,7 @@ hide behind an old mark. Marks are saved with the session.
 
 ### Risky-change flags
 
-Some changes deserve a second look, so Rewind puts a red `!` next to the file
+Some changes deserve a second look, so difftrail puts a red `!` next to the file
 and says why at the top of its diff. It flags:
 
 - **Tests**: a test file deleted, tests removed, or tests switched off
@@ -173,7 +173,7 @@ and says why at the top of its diff. It flags:
 - **Dependencies**: `Cargo.toml`, `package.json`, lockfiles, `requirements.txt`, ...
 - **Deletions**: a deleted file, or 50 or more lines removed
 
-A flag means "look here", not "this is wrong", and Rewind leans towards
+A flag means "look here", not "this is wrong", and difftrail leans towards
 flagging too much rather than too little. Press `d` once you've checked a
 flagged file: the `!` turns dim and the reasons stay visible, marked
 "(dismissed)". A new edit brings the flags back. In `--log` mode the reasons
@@ -201,7 +201,7 @@ There are a few other tools in this space, each with a different focus:
 
 | Tool | Focus |
 | --- | --- |
-| **Rewind** | A timeline you can scrub, live or after the fact, with turns, review marks, risk flags and restore. Works with any agent, no setup. |
+| **difftrail** | A timeline you can scrub, live or after the fact, with turns, review marks, risk flags and restore. Works with any agent, no setup. |
 | [kizu](https://github.com/annenpolka/kizu) | Live diff with inline review comments that are fed back to Claude Code through hooks. |
 | [diffpane](https://github.com/Astro-Han/diffpane) | A minimal, zero-config live diff pane for AI coding agents. |
 | [agentdiff](https://github.com/codeprakhar25/agentdiff) | Records which AI agent wrote which line, in git (provenance rather than live review). |
@@ -209,21 +209,31 @@ There are a few other tools in this space, each with a different focus:
 
 If you want to talk back to the agent from the diff, kizu is worth a look. If
 you want to see *how* the code got where it is, step by step, and undo any
-step, that's what Rewind is for.
+step, that's what difftrail is for.
 
 ## Contributing
 
 Bug reports and ideas are welcome in
-[Issues](https://github.com/DesertWolf/rewind/issues). To build it yourself:
+[Issues](https://github.com/DesertWolf/difftrail/issues). To build it yourself:
 
 ```sh
-git clone https://github.com/DesertWolf/rewind
-cd rewind
+git clone https://github.com/DesertWolf/difftrail
+cd difftrail
 cargo test
 cargo run -- path/to/some/project
 ```
 
 Releases are described in [RELEASING.md](RELEASING.md).
+
+## Used to be called Rewind
+
+difftrail was called Rewind before version 0.4.0. If you used Rewind:
+
+- Uninstall it (`brew uninstall DesertWolf/tap/rewind`, or delete the `rewind`
+  binary) and install difftrail as above.
+- Your history comes with you: the first time difftrail opens a project, it
+  renames the old `.rewind/` folder to `.difftrail/`.
+- Rename any `.rewindignore` file to `.difftrailignore` (difftrail reminds you).
 
 ## License
 

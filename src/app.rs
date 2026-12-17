@@ -719,7 +719,7 @@ impl App {
     // confirmation popup for it. Never writes anything by itself; see
     // `apply_restore` for that. Reads the real file on disk to decide, since
     // it can differ from what History remembers (an edit made outside
-    // Rewind, say).
+    // difftrail, say).
     pub fn start_restore(&mut self) {
         let Some(path) = self
             .listed_paths()
@@ -1702,13 +1702,13 @@ mod tests {
     #[test]
     fn startup_notes_are_shown_together_and_a_later_note_is_added() {
         let mut app = resumed_app().with_notes(&[
-            "added .rewind/ to .git/info/exclude".to_string(),
+            "added .difftrail/ to .git/info/exclude".to_string(),
             "HEAD moved since this session: a1b2c3d → e4f5a6b".to_string(),
         ]);
         app.apply(WatchMsg::CaughtUp { changed: 1 });
         let text = app.notice.as_ref().unwrap().text.clone();
         assert!(
-            text.contains("added .rewind/ to .git/info/exclude"),
+            text.contains("added .difftrail/ to .git/info/exclude"),
             "{text}"
         );
         assert!(text.contains("a1b2c3d → e4f5a6b"), "{text}");
@@ -2040,7 +2040,7 @@ mod tests {
 
     #[test]
     fn capital_r_then_n_writes_nothing() {
-        let root = crate::git::tests::temp("rewind-cancel");
+        let root = crate::git::tests::temp("difftrail-cancel");
         let mut app = rewind_app(&root);
         app.handle_key(key(KeyCode::Char('R')));
         assert_eq!(app.pending_rewind.as_ref().unwrap().files.len(), 3);
@@ -2054,7 +2054,7 @@ mod tests {
 
     #[test]
     fn capital_r_then_y_rewinds_every_file_with_one_snapshot_each() {
-        let root = crate::git::tests::temp("rewind-confirm");
+        let root = crate::git::tests::temp("difftrail-confirm");
         let mut app = rewind_app(&root);
         app.handle_key(key(KeyCode::Char('R')));
         app.handle_key(key(KeyCode::Char('y')));
@@ -2089,7 +2089,7 @@ mod tests {
 
     #[test]
     fn a_file_deleted_by_a_rewind_shows_as_deleted_and_r_brings_it_back() {
-        let root = crate::git::tests::temp("rewind-undo-delete");
+        let root = crate::git::tests::temp("difftrail-undo-delete");
         let mut app = rewind_app(&root);
         app.handle_key(key(KeyCode::Char('R')));
         app.handle_key(key(KeyCode::Char('y')));
@@ -2115,7 +2115,7 @@ mod tests {
 
     #[test]
     fn a_failing_file_does_not_stop_the_others_and_is_reported_in_red() {
-        let root = crate::git::tests::temp("rewind-partial");
+        let root = crate::git::tests::temp("difftrail-partial");
         let mut h = History::new();
         h.record(Path::new("a.txt"), Some("one\n".into())); // #1
         h.record(Path::new("a.txt"), Some("two\n".into())); // #2
@@ -2149,7 +2149,7 @@ mod tests {
 
     #[test]
     fn capital_r_says_already_matches_when_nothing_needs_changing() {
-        let root = crate::git::tests::temp("rewind-matches");
+        let root = crate::git::tests::temp("difftrail-matches");
         let mut app = rewind_app(&root);
         app.go_live(); // the playhead is the newest snapshot: nothing is newer
         app.handle_key(key(KeyCode::Char('R')));

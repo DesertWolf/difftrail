@@ -1,6 +1,6 @@
 // "1 file", "2 files": one tiny helper so every count in the program is
 // worded the same way. Only regular nouns (add an "s") are supported, which
-// is all Rewind needs: file, snapshot, turn, session.
+// is all difftrail needs: file, snapshot, turn, session.
 
 pub fn count(n: usize, noun: &str) -> String {
     if n == 1 {

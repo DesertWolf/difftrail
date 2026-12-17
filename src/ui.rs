@@ -137,7 +137,7 @@ fn draw_timeline(frame: &mut Frame, area: Rect, app: &App) {
                 } else {
                     color
                 };
-                // Changes made while Rewind was closed are drawn dim.
+                // Changes made while difftrail was closed are drawn dim.
                 let color = if t.offline {
                     color.add_modifier(Modifier::DIM)
                 } else {
@@ -626,7 +626,7 @@ const HELP: &[(&str, &str)] = &[
 const BASELINE_HELP: &[&str] = &[
     "Baseline: what session mode compares with",
     "  HEAD a1b2c3d  the last git commit, read once at launch",
-    "  start         the files as they were when Rewind started",
+    "  start         the files as they were when difftrail started",
     "  ◦ marks changes that were already there at launch.",
     "  A commit made during the session is not picked up (TODO).",
 ];
@@ -635,11 +635,11 @@ const BASELINE_HELP: &[&str] = &[
 fn saved_help(app: &App) -> String {
     match &app.saved {
         Some(saved) => format!(
-            "Saved in .rewind/: {} of {} (--max-history-mb); opens as it was",
+            "Saved in .difftrail/: {} of {} (--max-history-mb); opens as it was",
             format_size(saved.size()),
             format_size(saved.cap_bytes)
         ),
-        None => "Not saved (--no-save): history ends when Rewind quits".to_string(),
+        None => "Not saved (--no-save): history ends when difftrail quits".to_string(),
     }
 }
 
@@ -1551,7 +1551,7 @@ mod tests {
         saver.finish();
         let screen = render(&app, 100, 24);
         println!("{screen}");
-        assert!(screen.contains("Saved in .rewind/:"), "{screen}");
+        assert!(screen.contains("Saved in .difftrail/:"), "{screen}");
         assert!(
             screen.contains("of 200.0 MB (--max-history-mb)"),
             "{screen}"

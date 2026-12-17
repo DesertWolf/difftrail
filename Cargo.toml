@@ -1,19 +1,17 @@
 [package]
-# The crate is published as "rewind-tui" because "rewind" is already taken on
-# crates.io. The command you run is still `rewind` (see [[bin]] below).
-name = "rewind-tui"
-version = "0.3.0"
+name = "difftrail"
+version = "0.4.0"
 edition = "2024"
-description = "Watch your AI coding partner's file changes live, as a scrollable timeline of diffs"
+description = "A live, scrubbable timeline of every change your AI coding partner makes"
 license = "MIT"
-repository = "https://github.com/DesertWolf/rewind"
-homepage = "https://github.com/DesertWolf/rewind"
+repository = "https://github.com/DesertWolf/difftrail"
+homepage = "https://github.com/DesertWolf/difftrail"
 readme = "README.md"
 keywords = ["diff", "tui", "ai", "watch", "review"]
 categories = ["command-line-utilities", "development-tools"]
 
 [[bin]]
-name = "rewind"
+name = "difftrail"
 path = "src/main.rs"
 
 # --- Packaging -------------------------------------------------------------
@@ -21,26 +19,26 @@ path = "src/main.rs"
 # Release settings for `dist` that apply to this package (the rest live in
 # dist-workspace.toml).
 [package.metadata.dist]
-# Name the Homebrew formula after the command, so it's `brew install rewind`.
-formula = "rewind"
+# Name the Homebrew formula after the command: `brew install DesertWolf/tap/difftrail`.
+formula = "difftrail"
 
 # Build a Debian/Ubuntu package (.deb) on every release, with cargo-deb, and
 # attach it to the GitHub release next to the other downloads.
 [[package.metadata.dist.extra-artifacts]]
-artifacts = ["rewind_amd64.deb"]
-build = ["sh", "-c", "cargo install cargo-deb --locked && cargo deb --output rewind_amd64.deb"]
+artifacts = ["difftrail_amd64.deb"]
+build = ["sh", "-c", "cargo install cargo-deb --locked && cargo deb --output difftrail_amd64.deb"]
 
 # Settings for cargo-deb (`cargo deb` builds target/debian/*.deb).
 [package.metadata.deb]
-name = "rewind"
+name = "difftrail"
 maintainer = "DesertWolf"
 section = "devel"
 extended-description = """\
-Rewind watches a folder while an AI coding partner edits it and records each \
+difftrail watches a folder while an AI coding partner edits it and records each \
 real change as a snapshot, so you can review the diffs live or scroll back \
 through the history."""
 assets = [
-    ["target/release/rewind", "usr/bin/", "755"],
+    ["target/release/difftrail", "usr/bin/", "755"],
 ]
 
 [dependencies]

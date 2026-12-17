@@ -2,8 +2,8 @@
 //   1. Temp files that editors create while saving (`foo.txt.tmp`, `.foo.swp`,
 //      `foo~`, `4913`, ...). These are never real changes.
 //   2. Ignore rules: .gitignore, .git/info/exclude and a project-level
-//      `.rewindignore` (same syntax as .gitignore), using the `ignore` crate
-//      that ripgrep is built on. `.git/` and `.rewind/` are always ignored.
+//      `.difftrailignore` (same syntax as .gitignore), using the `ignore` crate
+//      that ripgrep is built on. `.git/` and `.difftrail/` are always ignored.
 //
 // Extra rules that apply when the project has no .gitignore of its own:
 // `target/` and `node_modules/` are skipped (they are huge and never what you
@@ -22,9 +22,10 @@ use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use ignore::{Match, WalkBuilder};
 
 // Folders that are never reported, whatever the ignore files say.
-// (`.rewind/` doesn't exist yet; it is reserved for Rewind's own data.)
-const ALWAYS_IGNORED: &[&str] = &[".git", ".rewind"];
-const PROJECT_IGNORE_FILE: &str = ".rewindignore";
+// (`.difftrail/` doesn't exist yet; it is reserved for difftrail's own data.)
+// `.rewind` is where history lived before the rename (see store.rs).
+const ALWAYS_IGNORED: &[&str] = &[".git", ".difftrail", ".rewind"];
+pub const PROJECT_IGNORE_FILE: &str = ".difftrailignore";
 // Folders skipped when the project folder has no .gitignore.
 const DEFAULT_IGNORED_DIRS: &[&str] = &["target", "node_modules"];
 
@@ -209,7 +210,7 @@ impl Rules {
 }
 
 // Read the ignore files that live in `dir`. At the project root that also
-// means `.git/info/exclude` and `.rewindignore`.
+// means `.git/info/exclude` and `.difftrailignore`.
 fn load_rules(dir: &Path, is_root: bool) -> Option<Gitignore> {
     let mut builder = GitignoreBuilder::new(dir);
     let mut found = false;
@@ -269,7 +270,7 @@ mod tests {
 
     fn project() -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
-            "rewind-rules-{}-{:?}",
+            "difftrail-rules-{}-{:?}",
             std::process::id(),
             std::thread::current().id()
         ));
@@ -278,25 +279,25 @@ mod tests {
         fs::create_dir_all(dir.join("build")).unwrap();
         fs::create_dir_all(dir.join(".git/info")).unwrap();
         fs::write(dir.join(".gitignore"), "*.log\nbuild/\n!keep.log\n").unwrap();
-        fs::write(dir.join(".rewindignore"), "secret.txt\n").unwrap();
+        fs::write(dir.join(".difftrailignore"), "secret.txt\n").unwrap();
         fs::write(dir.join(".git/info/exclude"), "excluded.txt\n").unwrap();
         fs::write(dir.join("sub/.gitignore"), "local.txt\n").unwrap();
         dunce::canonicalize(&dir).unwrap()
     }
 
     #[test]
-    fn rules_match_gitignore_exclude_rewindignore_and_nested_files() {
+    fn rules_match_gitignore_exclude_difftrailignore_and_nested_files() {
         let root = project();
         let mut rules = Rules::new(&root, false);
         for ignored in [
             "debug.log",
             "sub/deep/x.log",
             "build/out.txt", // inside an ignored folder
-            "secret.txt",    // .rewindignore
+            "secret.txt",    // .difftrailignore
             "excluded.txt",  // .git/info/exclude
             "sub/local.txt", // nested .gitignore
             ".git/HEAD",
-            ".rewind/data",
+            ".difftrail/data",
             "sub/.git/x",
             "foo.txt.tmp",
         ] {
@@ -350,9 +351,9 @@ mod tests {
         assert_eq!(
             found,
             [
+                ".difftrailignore",
                 ".env",
                 ".gitignore",
-                ".rewindignore",
                 "keep.rs",
                 "sub/.gitignore",
                 "sub/ok.txt"
@@ -364,7 +365,7 @@ mod tests {
     // A project folder with no .gitignore at all.
     fn bare_project() -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
-            "rewind-bare-{}-{:?}",
+            "difftrail-bare-{}-{:?}",
             std::process::id(),
             std::thread::current().id()
         ));
@@ -380,7 +381,7 @@ mod tests {
         let root = bare_project();
         let mut rules = Rules::new(&root, false);
         for ignored in [
-            "target/debug/rewind",
+            "target/debug/difftrail",
             "node_modules/pkg/index.js",
             "web/node_modules/pkg/index.js", // at any depth
             "target",
@@ -418,7 +419,7 @@ mod tests {
         fs::write(root.join(".gitignore"), "*.log\n").unwrap();
         let mut rules = Rules::new(&root, false);
         // The project says nothing about target/, so it is NOT skipped now.
-        assert!(!rules.is_ignored(Path::new("target/debug/rewind")));
+        assert!(!rules.is_ignored(Path::new("target/debug/difftrail")));
         assert!(rules.is_ignored(Path::new("a.log")));
         fs::write(root.join("target/debug/a"), "x").unwrap();
         let mut found = Vec::new();

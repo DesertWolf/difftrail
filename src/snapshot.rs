@@ -47,14 +47,14 @@ pub struct Snapshot {
     pub contents: Option<String>,
     pub time: DateTime<Local>,
     // True if this change was found when a saved session was reopened: the
-    // file was edited while Rewind was closed. `time` is then when we
+    // file was edited while difftrail was closed. `time` is then when we
     // noticed it, not when it happened.
     pub offline: bool,
     // `Some(id)` if this snapshot was made by pressing `r` to restore the
     // file to an earlier snapshot (or undelete it): which snapshot it was
     // restored from. `Some(0)` is special: snapshot ids start at 1, so 0
     // can't be a real one; it means "restored to the launch version" (what
-    // was on disk when Rewind started), which has no snapshot of its own.
+    // was on disk when difftrail started), which has no snapshot of its own.
     // `None` means an ordinary change.
     pub restored_from: Option<usize>,
 }
@@ -62,7 +62,7 @@ pub struct Snapshot {
 // What session mode compares against.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BaselineSource {
-    // The files as they were on disk when Rewind started.
+    // The files as they were on disk when difftrail started.
     Start,
     // The last git commit (HEAD). `head` is its short hash, e.g. "a1b2c3d".
     Git { head: String },
@@ -75,7 +75,7 @@ pub struct History {
 
     // Two different starting points, on purpose:
     //
-    // `start` is what was ON DISK when Rewind launched. It is where every
+    // `start` is what was ON DISK when difftrail launched. It is where every
     // file's history begins: the first snapshot of a file is diffed against
     // it (step and turn modes), and it decides whether a change is real.
     start: HashMap<PathBuf, String>,
@@ -240,7 +240,7 @@ impl History {
     // for the newest snapshot of this path that still has contents, so a
     // deleted file finds its last version before the delete (an "undelete").
     // If no snapshot of this path has ever had contents (it was there when
-    // Rewind started and the very first thing that happened to it was a
+    // difftrail started and the very first thing that happened to it was a
     // delete, with no edit recorded in between), fall back to what was on
     // disk at launch (`start_of`), using id 0 to mean "the launch version"
     // (see the comment on `Snapshot::restored_from`). `None` means there is
@@ -297,7 +297,7 @@ impl History {
         self.record_as(path, contents, false, None)
     }
 
-    // Like `record`, for a change found while Rewind was closed.
+    // Like `record`, for a change found while difftrail was closed.
     pub fn record_offline(&mut self, path: &Path, contents: Option<String>) -> Option<&Snapshot> {
         self.record_as(path, contents, true, None)
     }

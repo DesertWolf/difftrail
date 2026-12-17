@@ -12,7 +12,7 @@ use crate::diff::diff_text;
 use crate::snapshot::History;
 
 // What is at `root/rel` right now, read fresh: it may differ from what
-// History remembers (someone could have edited it outside Rewind).
+// History remembers (someone could have edited it outside difftrail).
 pub enum OnDisk {
     Missing,
     // Couldn't be read as text: binary, not UTF-8, a permissions error, ...
@@ -170,7 +170,7 @@ pub fn write_file(root: &Path, rel: &Path, text: &str) -> io::Result<()> {
         .file_name()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "no file name to restore"))?
         .to_os_string();
-    tmp_name.push(".rewind-restore.tmp");
+    tmp_name.push(".difftrail-restore.tmp");
     let tmp = target.with_file_name(tmp_name);
 
     fs::write(&tmp, text)?;
@@ -188,7 +188,7 @@ mod tests {
 
     fn temp(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
-            "rewind-restore-{name}-{}-{:?}",
+            "difftrail-restore-{name}-{}-{:?}",
             std::process::id(),
             std::thread::current().id()
         ));
@@ -277,9 +277,9 @@ mod tests {
     #[test]
     fn delete_refuses_escaping_paths() {
         let root = temp("delete-escape");
-        let outside = root.parent().unwrap().join("rewind-delete-victim.txt");
+        let outside = root.parent().unwrap().join("difftrail-delete-victim.txt");
         fs::write(&outside, "keep me").unwrap();
-        let rel = Path::new("../rewind-delete-victim.txt");
+        let rel = Path::new("../difftrail-delete-victim.txt");
         assert!(delete_file(&root, rel).is_err());
         assert!(delete_file(&root, Path::new("sub/../../x.txt")).is_err());
         #[cfg(unix)]

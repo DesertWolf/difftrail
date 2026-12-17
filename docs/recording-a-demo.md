@@ -1,12 +1,12 @@
 # Recording a demo GIF
 
-A short GIF at the top of the README sells Rewind better than any text. The
+A short GIF at the top of the README sells difftrail better than any text. The
 same clip works for Instagram Reels and YouTube Shorts if you also export it as
 an MP4. Aim for 15 to 30 seconds.
 
 ## What to show
 
-1. Rewind open and **live** in an empty-ish project.
+1. difftrail open and **live** in an empty-ish project.
 2. Files appearing as an AI agent edits them (the diffs scrolling in).
 3. Pressing `←` a few times and `[` to scrub back through a turn.
 4. `m` to mark a file reviewed (the green ✓), and `!` landing on a flagged file.
@@ -21,7 +21,7 @@ scaled down, and use a large font (16 to 18 pt).
 so every take is identical. Install with `brew install vhs`.
 
 Real AI edits are hard to script, so fake them: a small shell script that
-writes files with pauses in between looks the same to Rewind.
+writes files with pauses in between looks the same to difftrail.
 
 `docs/fake-agent.sh` (example):
 
@@ -49,7 +49,7 @@ Set Height 700
 Set Theme "Catppuccin Mocha"
 
 Hide
-Type "rm -rf /tmp/demo && mkdir /tmp/demo && (sh docs/fake-agent.sh /tmp/demo &) && rewind --new /tmp/demo"
+Type "rm -rf /tmp/demo && mkdir /tmp/demo && (sh docs/fake-agent.sh /tmp/demo &) && difftrail --new /tmp/demo"
 Enter
 Show
 
@@ -74,7 +74,7 @@ real agent.
 
 ```sh
 brew install asciinema agg
-asciinema rec demo.cast        # start Rewind, let the agent work, press q, then Ctrl+D
+asciinema rec demo.cast        # start difftrail, let the agent work, press q, then Ctrl+D
 agg --font-size 18 demo.cast docs/demo.gif
 ```
 
@@ -84,7 +84,7 @@ Trim dead time with `asciinema rec --idle-time-limit 1`.
 
 For social video, a plain screen recording often looks best: macOS
 `Cmd+Shift+5`, record just the terminal window, then crop to 9:16 for Reels and
-Shorts. Split the screen with the agent on one side and Rewind on the other so
+Shorts. Split the screen with the agent on one side and difftrail on the other so
 viewers see cause and effect.
 
 ## Putting it in the README
@@ -94,5 +94,5 @@ Save the GIF as `docs/demo.gif` (try to keep it under 5 MB; `gifsicle -O3
 of the README with:
 
 ```md
-![Rewind showing an AI agent's edits live](docs/demo.gif)
+![difftrail showing an AI agent's edits live](docs/demo.gif)
 ```

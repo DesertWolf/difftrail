@@ -35,7 +35,7 @@ const TICK: Duration = Duration::from_millis(50);
 // (PathBuf, String): sending moves it across the channel, with no copying.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WatchMsg {
-    // A file as it was on disk when Rewind started.
+    // A file as it was on disk when difftrail started.
     StartFile(PathBuf, String),
     // A file as it was in the git baseline (HEAD). Only sent in git mode.
     BaselineFile(PathBuf, String),
@@ -49,7 +49,7 @@ pub enum WatchMsg {
     // The file as it is now: `None` means it no longer exists.
     Changed(PathBuf, Option<String>),
     // Like `Changed`, but found by comparing the disk with a saved session
-    // when it was reopened: the edit happened while Rewind was closed.
+    // when it was reopened: the edit happened while difftrail was closed.
     OfflineChanged(PathBuf, Option<String>),
     // The comparison with the saved session is finished.
     CaughtUp {
@@ -117,7 +117,7 @@ pub fn spawn(
     // just borrow them.
     // The thread gets a name so the panic hook can tell it from "main".
     let handle = thread::Builder::new()
-        .name("rewind-watcher".to_string())
+        .name("difftrail-watcher".to_string())
         .spawn(move || {
             // `catch_unwind` turns a panic inside the worker into a value, so
             // a bug here shows up as a status-bar error instead of killing
@@ -197,7 +197,7 @@ fn run(
 }
 
 // Compare the disk with what a saved session ended with. Every difference is
-// sent as an `OfflineChanged`: edits made while Rewind was not running.
+// sent as an `OfflineChanged`: edits made while difftrail was not running.
 fn catch_up(
     root: &Path,
     known: &HashMap<PathBuf, String>,
@@ -331,7 +331,7 @@ fn load_git_baseline(
         repo.head,
         root.display()
     ));
-    // Files Rewind ignores (.gitignore, temp names...) must be left out of
+    // Files difftrail ignores (.gitignore, temp names...) must be left out of
     // HEAD too, or they would look like "deleted from disk".
     let mut rules = Rules::new(root, true);
     let result = repo.load_head(
@@ -480,7 +480,7 @@ mod tests {
     #[test]
     fn opening_a_file_is_not_a_change() {
         use notify::event::{AccessKind, AccessMode, CreateKind, EventKind};
-        let dir = std::env::temp_dir().join(format!("rewind-access-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("difftrail-access-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join(".gitignore"), "build/\n").unwrap();
@@ -511,7 +511,7 @@ mod tests {
 
     #[test]
     fn worker_sends_baseline_then_changes_and_stops() {
-        let dir = std::env::temp_dir().join(format!("rewind-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("difftrail-test-{}", std::process::id()));
         fs::create_dir_all(dir.join(".git")).unwrap();
         fs::write(dir.join("old.txt"), "old\n").unwrap();
         fs::write(dir.join("bin.dat"), [0xff, 0xfe, 0x00]).unwrap();
@@ -720,7 +720,7 @@ mod tests {
     fn files_rewind_ignores_are_not_reported_as_deleted() {
         need_git!();
         // `build/out.txt` is tracked, but the project's .gitignore ignores
-        // build/, so Rewind never sees it on disk: it must not show up as
+        // build/, so difftrail never sees it on disk: it must not show up as
         // "deleted" just because HEAD has it.
         let dir = repo_with_files(
             "e2e-ignored",
@@ -735,7 +735,7 @@ mod tests {
         fs::write(dir.join("build/out.txt"), "o\n").unwrap();
         git(&dir, &["add", "-f", "-A"]);
         git(&dir, &["commit", "-q", "-m", "tracked ignored files"]);
-        // The temp-named files stay on disk; Rewind skips them on both sides.
+        // The temp-named files stay on disk; difftrail skips them on both sides.
 
         let repo = Git::system().discover(&dir).unwrap();
         let (mut app, _rx, stop, handle) = app_after_baseline(&dir, Baseline::Git(repo));
@@ -747,7 +747,7 @@ mod tests {
 
     #[test]
     fn the_start_baseline_note_reaches_the_app() {
-        let dir = std::env::temp_dir().join(format!("rewind-note-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("difftrail-note-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("a.txt"), "a\n").unwrap();
         let root = dunce::canonicalize(&dir).unwrap();
