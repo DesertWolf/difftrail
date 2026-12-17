@@ -16,7 +16,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, List, ListItem, ListState, Paragraph};
 
-use crate::app::{App, CompareMode, FileEntry};
+use crate::app::{App, CompareMode, FileEntry, PendingRestore};
 use crate::diff::{DiffLine, LineKind, hunk_header};
 use crate::plural;
 use crate::snapshot::ChangeKind;
@@ -26,6 +26,7 @@ const GREEN: Style = Style::new().fg(Color::Green);
 const YELLOW: Style = Style::new().fg(Color::Yellow);
 const RED: Style = Style::new().fg(Color::Red);
 const CYAN: Style = Style::new().fg(Color::Cyan);
+const MAGENTA: Style = Style::new().fg(Color::Magenta);
 const DIM: Style = Style::new().add_modifier(Modifier::DIM);
 
 // Breakpoints: how wide the terminal must be for each layout.
@@ -93,6 +94,9 @@ pub fn draw(frame: &mut Frame, app: &App) {
     if app.show_help {
         draw_help(frame, frame.area(), app);
     }
+    if let Some(pending) = &app.pending_restore {
+        draw_restore_confirm(frame, frame.area(), app, pending);
+    }
 }
 
 // Two lines: a row of ticks, then "where am I" text and the live/paused badge.
@@ -120,6 +124,8 @@ fn draw_timeline(frame: &mut Frame, area: Rect, app: &App) {
                     ChangeKind::Modified => YELLOW,
                     ChangeKind::Deleted => RED,
                 };
+                // A restore (`r`) gets its own colour, whatever the kind.
+                let color = if t.restored { MAGENTA } else { color };
                 // The playhead's turn is underlined; the playhead itself is
                 // reversed (colours swapped) with a heavier glyph.
                 let color = if t.in_turn {
@@ -394,8 +400,12 @@ fn draw_diff(frame: &mut Frame, area: Rect, app: &App) {
     } else {
         ""
     };
+    let restored = match current.restored_from {
+        Some(id) => format!(" · restored from #{id}"),
+        None => String::new(),
+    };
     let rest = format!(
-        " · {what}{closed} · {} {mode_tag}{reviewed} ",
+        " · {what}{closed} · {} {mode_tag}{reviewed}{restored} ",
         current.kind.label()
     );
     let path_room = (area.width as usize).saturating_sub(2 + 1 + rest.chars().count());
@@ -595,6 +605,7 @@ const HELP: &[(&str, &str)] = &[
     ("m  M", "mark file / whole turn reviewed (✓)"),
     ("n  !", "next unreviewed / flagged (!) file"),
     ("d", "dismiss this file's flags (until it changes)"),
+    ("r", "restore this file to the playhead"),
     ("Tab", "show / hide the file list (narrow)"),
     ("?", "this help"),
     ("q  Esc  Ctrl+C", "quit"),
@@ -681,6 +692,48 @@ fn draw_help(frame: &mut Frame, area: Rect, app: &App) {
                 .title(" Help ")
                 // On the bottom border so it can't be cut off on short screens.
                 .title_bottom(" press any key to close "),
+        ),
+        popup,
+    );
+}
+
+// The confirmation popup for `r` (restore), drawn like `draw_help`: cleared
+// and centered, sized to fit its own (usually short) text.
+fn draw_restore_confirm(frame: &mut Frame, area: Rect, app: &App, pending: &PendingRestore) {
+    let time = app
+        .history
+        .get(pending.from_id)
+        .map(|s| s.time.format("%H:%M:%S").to_string())
+        .unwrap_or_default();
+    let mut lines = vec![
+        Line::from(pending.path.display().to_string()),
+        Line::from(format!("restore to #{} ({time})", pending.from_id)),
+        Line::from(pending.what.clone()),
+    ];
+    // The AI may still be mid-edit: warn that it could overwrite this.
+    if app.is_editing() {
+        lines.push(Line::from(Span::styled(
+            "The AI is still editing; it may overwrite this.",
+            YELLOW,
+        )));
+    }
+
+    let want_w = lines.iter().map(|l| l.width()).max().unwrap_or(0) as u16 + 4;
+    let want_h = lines.len() as u16 + 2;
+    let w = want_w.min(area.width);
+    let h = want_h.min(area.height);
+    let popup = Rect::new(
+        area.x + (area.width - w) / 2,
+        area.y + (area.height - h) / 2,
+        w,
+        h,
+    );
+    frame.render_widget(Clear, popup);
+    frame.render_widget(
+        Paragraph::new(lines).block(
+            Block::bordered()
+                .title(" Restore ")
+                .title_bottom(" y restore · any other key cancels "),
         ),
         popup,
     );
@@ -1368,7 +1421,7 @@ mod tests {
     fn the_help_shows_the_size_of_saved_history_or_that_nothing_is_saved() {
         let mut app = App::new(PathBuf::from("/proj"), History::new());
         press(&mut app, KeyCode::Char('?'));
-        let screen = render(&app, 100, 24);
+        let screen = render(&app, 100, 25);
         assert!(screen.contains("Not saved (--no-save)"), "{screen}");
 
         let root = crate::git::tests::temp("ui-help-size");
@@ -1377,15 +1430,50 @@ mod tests {
         let (saver, _) = crate::store::Saver::fresh(&store, meta, 200_000_000).unwrap();
         app.saved = Some(saver.info());
         saver.finish();
-        let screen = render(&app, 100, 24);
+        let screen = render(&app, 100, 25);
         println!("{screen}");
         assert!(screen.contains("Saved in .rewind/:"), "{screen}");
         assert!(
             screen.contains("of 200.0 MB (--max-history-mb)"),
             "{screen}"
         );
-        // The whole popup, including its close hint, fits a 24-row screen.
+        // The whole popup, including its close hint, fits a 25-row screen.
         assert!(screen.contains("press any key to close"));
+    }
+
+    #[test]
+    fn restore_popup_fits_60x20() {
+        let mut app = fake_app();
+        app.pending_restore = Some(PendingRestore {
+            path: PathBuf::from("src/a.txt"),
+            from_id: 1,
+            target: "one\nTWO\nthree\n".to_string(),
+            what: "+1 -1 lines".to_string(),
+        });
+        let screen = render(&app, 60, 20);
+        println!("{screen}");
+        assert!(screen.contains("Restore"));
+        assert!(screen.contains("src/a.txt"));
+        assert!(screen.contains("restore to #1 (22:15:19)"));
+        assert!(screen.contains("+1 -1 lines"));
+        assert!(screen.contains("y restore"));
+        assert_eq!(screen.lines().count(), 20);
+    }
+
+    #[test]
+    fn restore_popup_warns_when_the_ai_is_still_editing() {
+        let mut app = App::new(PathBuf::from("/proj"), History::new());
+        app.history.record(Path::new("a.txt"), Some("x\n".into()));
+        app.live = true; // just made: is_editing() is true
+        app.pending_restore = Some(PendingRestore {
+            path: PathBuf::from("a.txt"),
+            from_id: 1,
+            target: "y\n".to_string(),
+            what: "overwrite".to_string(),
+        });
+        let screen = render(&app, 80, 20);
+        println!("{screen}");
+        assert!(screen.contains("still editing"));
     }
 
     #[test]

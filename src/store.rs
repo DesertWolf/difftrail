@@ -120,6 +120,12 @@ struct SnapshotRecord {
     // `default`: an older file without this field reads as `false`.
     #[serde(default)]
     offline: bool,
+    // Which snapshot this was restored from (`r`), if any. `default`: an
+    // older file without this field reads as `None`. `skip_serializing_if`
+    // leaves it out of ordinary lines entirely, so old sessions keep reading
+    // the same way forever.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    restored_from: Option<usize>,
 }
 
 // Used only to find which objects some file refers to. Fields we don't list
@@ -419,6 +425,7 @@ impl Store {
             contents,
             time,
             offline: rec.offline,
+            restored_from: rec.restored_from,
         })
     }
 
@@ -934,6 +941,7 @@ impl Writer {
                     kind: snap.kind,
                     hash,
                     offline: snap.offline,
+                    restored_from: snap.restored_from,
                 };
                 let bytes = write_line(&mut self.snaps_out, &rec)?;
                 self.snaps_out.flush()?; // now it is really in the file
@@ -1100,6 +1108,7 @@ mod tests {
             assert_eq!(x.kind, y.kind);
             assert_eq!(x.contents, y.contents);
             assert_eq!(x.offline, y.offline);
+            assert_eq!(x.restored_from, y.restored_from);
             // RFC 3339 keeps nanoseconds, so the time survives exactly.
             assert_eq!(x.time, y.time);
         }
@@ -1153,6 +1162,53 @@ mod tests {
         // The baseline differs from start here, so it has its own file.
         let dir = root.join(".rewind/sessions").join(&session.name);
         assert!(dir.join("baseline.jsonl").exists());
+    }
+
+    #[test]
+    fn restored_from_round_trips_and_an_older_line_without_it_still_loads() {
+        let root = temp("store-restored-from");
+        let store = Store::new(&root);
+        let mut meta = Meta::new(&root, Duration::from_secs(3));
+        meta.root = root.to_path_buf();
+        let (saver, _) = Saver::fresh(&store, meta, BIG).unwrap();
+        let mut history = History::new();
+        saver.observe(&WatchMsg::StartFile(p("a.txt"), "one\n".into()));
+        history.set_start(p("a.txt"), "one\n".into());
+        saver.observe(&WatchMsg::BaselineDone {
+            files: 1,
+            source: BaselineSource::Start,
+            note: None,
+        });
+        history.finish_baseline(BaselineSource::Start);
+        // An ordinary change (no restored_from)...
+        feed(&saver, &mut history, "a.txt", Some("two\n"), false);
+        // ...then a restore (has one).
+        let before = history.snapshots.len();
+        history.record_restore(&p("a.txt"), Some("one\n".into()), 1);
+        saver.save_new(&history.snapshots[before..]);
+        saver.finish();
+
+        let name = Store::new(&root).session_names().pop().unwrap();
+        let file = root
+            .join(".rewind/sessions")
+            .join(&name)
+            .join("snapshots.jsonl");
+        let text = fs::read_to_string(&file).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert!(!lines[0].contains("restored_from"), "{}", lines[0]);
+        assert!(lines[1].contains("\"restored_from\":1"), "{}", lines[1]);
+
+        let (loaded, notes) = Store::new(&root).load_latest();
+        assert!(notes.is_empty(), "{notes:?}");
+        let loaded = loaded.unwrap();
+        assert_eq!(loaded.snapshots[0].restored_from, None);
+        assert_eq!(loaded.snapshots[1].restored_from, Some(1));
+
+        // A line saved by an older Rewind, with no restored_from key at all,
+        // still loads as None (not an error).
+        let raw = r#"{"id":1,"time":"2026-01-01T00:00:00+00:00","path":"old.txt","kind":"created","hash":null}"#;
+        let rec: SnapshotRecord = serde_json::from_str(raw).unwrap();
+        assert_eq!(rec.restored_from, None);
     }
 
     #[test]

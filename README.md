@@ -90,6 +90,17 @@ the AI edits the file again, the ✓ goes away on its own, so new changes never
 hide behind an old mark. Marks are saved with the session history and come back
 when you reopen Rewind. Press `?` in the app for every key.
 
+### Restoring
+
+Press `r` to put the selected file back the way it was at the playhead: the
+version you're looking at, or, if the file had already been deleted by then,
+its last version before the delete (an undelete). Rewind always asks first,
+showing what would change (how many lines, or that it would re-create a
+deleted file) and, if the AI still looks mid-edit, a warning that it might
+overwrite your restore. Press `y` to go ahead; any other key cancels. The
+restore itself is saved as its own snapshot, so the diff header and timeline
+show where it came from.
+
 ### Risky-change flags
 
 Some changes deserve a second look, so Rewind puts a red `!` next to the file

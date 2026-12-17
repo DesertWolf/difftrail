@@ -15,6 +15,8 @@ pub struct Tick {
     pub in_turn: bool,
     // Found when a saved session was reopened (drawn dim).
     pub offline: bool,
+    // Made by `r` (restore), rather than an ordinary edit (drawn in its own colour).
+    pub restored: bool,
 }
 
 // One tick per snapshot if it fits in `width` columns; otherwise snapshots
@@ -68,6 +70,7 @@ fn build(
                 is_playhead: false,
                 in_turn: false,
                 offline: false,
+                restored: false,
             });
         }
         let start = i * bucket;
@@ -78,6 +81,7 @@ fn build(
             // Two ranges overlap when each starts before the other ends.
             in_turn: turn.is_some_and(|(a, b)| start <= b && a <= end),
             offline: last.offline,
+            restored: last.restored_from.is_some(),
         });
         prev_last = Some(last);
     }
@@ -102,6 +106,7 @@ mod tests {
                 contents: None,
                 time: start + TimeDelta::seconds(*secs),
                 offline: false,
+                restored_from: None,
             })
             .collect()
     }
@@ -200,5 +205,14 @@ mod tests {
             shape,
             [(true, false), (true, false), (false, false), (true, true)]
         );
+    }
+
+    #[test]
+    fn a_restored_snapshot_is_marked() {
+        let mut snaps = snaps(&[(C, 0), (M, 1)]);
+        snaps[1].restored_from = Some(1);
+        let ticks = timeline_ticks(&snaps, 1, 20, GAP, None);
+        let marked: Vec<_> = ticks.iter().map(|t| t.restored).collect();
+        assert_eq!(marked, [false, true]);
     }
 }

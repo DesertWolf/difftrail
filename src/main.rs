@@ -28,6 +28,7 @@ mod diff;
 mod git;
 mod logmode;
 mod plural;
+mod restore;
 mod review;
 mod risk;
 mod rules;
@@ -315,9 +316,14 @@ fn run_tui(
         if event::poll(Duration::from_millis(50))? {
             match event::read()? {
                 Event::Key(key) if key.kind == KeyEventKind::Press => {
+                    // A key may add a snapshot of its own (`r` restores a
+                    // file), so save whatever appears, the same way
+                    // `apply_and_save` does for the watcher's messages.
+                    let before = app.history.snapshots.len();
                     app.handle_key(key); // `&mut self`: state changes here
-                    // A key may have added or taken away review marks.
                     if let Some(saver) = saver {
+                        saver.save_new(&app.history.snapshots[before..]);
+                        // A key may also have added or taken away review marks.
                         saver.save_marks(app.take_mark_events());
                     }
                     dirty = true;

@@ -169,6 +169,9 @@ fn print_snapshot(history: &History, id: usize, show_diff: bool) {
         d.removed,
         if snap.offline { " (while closed)" } else { "" }
     );
+    if let Some(from) = snap.restored_from {
+        println!("  restored from #{from}");
+    }
     let deleted = before.is_some() && snap.contents.is_none();
     for risk in crate::risk::assess(&snap.path, &d, deleted) {
         println!("{RED}  ! {}{RESET}", risk.describe());

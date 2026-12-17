@@ -50,6 +50,10 @@ pub struct Snapshot {
     // file was edited while Rewind was closed. `time` is then when we
     // noticed it, not when it happened.
     pub offline: bool,
+    // `Some(id)` if this snapshot was made by pressing `r` to restore the
+    // file to an earlier snapshot (or undelete it): which snapshot it was
+    // restored from. `None` for an ordinary change.
+    pub restored_from: Option<usize>,
 }
 
 // What session mode compares against.
@@ -228,6 +232,20 @@ impl History {
         self.snapshots.get(id.checked_sub(1)?)
     }
 
+    // What `r` (restore) would put back for `path`, as of snapshot `upto_id`:
+    // its text and which snapshot it came from. Walks backward from `upto_id`
+    // for the newest snapshot of this path that still has contents, so a
+    // deleted file finds its last version before the delete (an "undelete").
+    // `None` means there is nothing to restore: no snapshot of this path, up
+    // to here, has any contents.
+    pub fn restore_candidate(&self, path: &Path, upto_id: usize) -> Option<(&str, usize)> {
+        self.upto(upto_id)
+            .iter()
+            .rev()
+            .find(|s| s.path == path && s.contents.is_some())
+            .map(|s| (s.contents.as_deref().unwrap(), s.id))
+    }
+
     // The contents of this snapshot's file just before the snapshot, or None
     // if the file did not exist then.
     //
@@ -267,12 +285,27 @@ impl History {
     // `contents` is `Some(text)` if the file exists now, `None` if it is gone.
     // Returns `Some(&Snapshot)` if something really changed, else `None`.
     pub fn record(&mut self, path: &Path, contents: Option<String>) -> Option<&Snapshot> {
-        self.record_as(path, contents, false)
+        self.record_as(path, contents, false, None)
     }
 
     // Like `record`, for a change found while Rewind was closed.
     pub fn record_offline(&mut self, path: &Path, contents: Option<String>) -> Option<&Snapshot> {
-        self.record_as(path, contents, true)
+        self.record_as(path, contents, true, None)
+    }
+
+    // Like `record`, for a file put back by `r` (restore). `from_id` is the
+    // snapshot it was restored from, remembered on the new snapshot so the
+    // diff header and timeline can say where it came from. Dedupes just like
+    // `record`: if the file already has these contents, nothing is added (so
+    // the watcher noticing the same write afterwards never makes a second
+    // snapshot for one restore).
+    pub fn record_restore(
+        &mut self,
+        path: &Path,
+        contents: Option<String>,
+        from_id: usize,
+    ) -> Option<&Snapshot> {
+        self.record_as(path, contents, false, Some(from_id))
     }
 
     fn record_as(
@@ -280,6 +313,7 @@ impl History {
         path: &Path,
         contents: Option<String>,
         offline: bool,
+        restored_from: Option<usize>,
     ) -> Option<&Snapshot> {
         let kind = match (&contents, self.latest.get(path)) {
             // File exists and matches what we already have: no change.
@@ -309,6 +343,7 @@ impl History {
             contents, // moved into the snapshot; we're done with it here
             time: Local::now(),
             offline,
+            restored_from,
         });
         // `last()` gives `Option<&Snapshot>` - a borrow of the one we just pushed.
         self.snapshots.last()
@@ -511,6 +546,41 @@ mod tests {
         assert!(h.record(&p("ghost.txt"), None).is_none());
         assert!(h.snapshots.is_empty());
     }
-}
 
-//Another test to see it work and again
+    // ---- restore (`r`) ----
+
+    #[test]
+    fn restore_candidate_finds_the_newest_version_with_contents() {
+        let mut h = History::new();
+        h.record(&p("a.txt"), Some("one".into())); // 1
+        h.record(&p("a.txt"), Some("two".into())); // 2
+        h.record(&p("a.txt"), None); // 3: deleted
+        assert_eq!(h.restore_candidate(&p("a.txt"), 2), Some(("two", 2)));
+        // Deleted by #3: offers the undelete (what was there just before).
+        assert_eq!(h.restore_candidate(&p("a.txt"), 3), Some(("two", 2)));
+        // Before it ever existed: nothing to offer.
+        assert_eq!(h.restore_candidate(&p("a.txt"), 0), None);
+        // Never touched at all: nothing to offer.
+        assert_eq!(h.restore_candidate(&p("ghost.txt"), 3), None);
+    }
+
+    #[test]
+    fn record_restore_sets_restored_from_and_dedupes_like_record() {
+        let mut h = History::new();
+        h.record(&p("a.txt"), Some("one".into())); // 1
+        h.record(&p("a.txt"), Some("two".into())); // 2
+        let snap = h
+            .record_restore(&p("a.txt"), Some("one".into()), 1)
+            .unwrap();
+        assert_eq!(snap.id, 3);
+        assert_eq!(snap.restored_from, Some(1));
+        assert_eq!(snap.kind, ChangeKind::Modified);
+        // The same contents again, restored or not: no new snapshot.
+        assert!(
+            h.record_restore(&p("a.txt"), Some("one".into()), 1)
+                .is_none()
+        );
+        assert!(h.record(&p("a.txt"), Some("one".into())).is_none());
+        assert_eq!(h.snapshots.len(), 3);
+    }
+}

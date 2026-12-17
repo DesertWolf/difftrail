@@ -164,6 +164,7 @@ mod tests {
                 contents: Some(String::new()),
                 time: start + TimeDelta::milliseconds(*ms),
                 offline: false,
+                restored_from: None,
             })
             .collect()
     }
