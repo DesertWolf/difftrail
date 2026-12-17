@@ -1,5 +1,10 @@
 // Command-line checks that need no watching: bad flags fail fast with a clear
 // message instead of starting the UI.
+//
+// The tests marked `#[cfg(unix)]` run the real program and stop it with
+// Ctrl+C, sent as the Unix signal SIGINT by the `kill` command. Windows has no
+// `kill` (and no simple way to send Ctrl+C to another program), so those run
+// on macOS and Linux only.
 
 use std::process::{Command, Stdio};
 
@@ -43,6 +48,7 @@ fn baseline_flag_is_validated() {
     }
 }
 
+#[cfg(unix)] // stops rewind with `kill -INT` (see the top of the file)
 fn git_ok() -> bool {
     Command::new("git")
         .arg("--version")
@@ -51,6 +57,7 @@ fn git_ok() -> bool {
 }
 
 #[test]
+#[cfg(unix)] // stops rewind with `kill -INT` (see the top of the file)
 fn explicit_git_baseline_outside_a_repo_is_a_clear_error() {
     if !git_ok() {
         eprintln!("skipped: git is not on PATH");
@@ -59,7 +66,7 @@ fn explicit_git_baseline_outside_a_repo_is_a_clear_error() {
     let dir = std::env::temp_dir().join(format!("rewind-cli-norepo-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    let dir = dir.canonicalize().unwrap();
+    let dir = dunce::canonicalize(&dir).unwrap();
     let out = Command::new(env!("CARGO_BIN_EXE_rewind"))
         .args(["--baseline", "git"])
         .arg(&dir)
@@ -101,6 +108,7 @@ fn explicit_git_baseline_outside_a_repo_is_a_clear_error() {
 }
 
 #[test]
+#[cfg(unix)] // stops rewind with `kill -INT` (see the top of the file)
 fn log_mode_reports_the_head_baseline_in_a_repo() {
     if !git_ok() {
         eprintln!("skipped: git is not on PATH");
@@ -109,7 +117,7 @@ fn log_mode_reports_the_head_baseline_in_a_repo() {
     let dir = std::env::temp_dir().join(format!("rewind-cli-repo-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    let dir = dir.canonicalize().unwrap();
+    let dir = dunce::canonicalize(&dir).unwrap();
     let git = |args: &[&str]| {
         assert!(
             Command::new("git")
@@ -166,6 +174,7 @@ fn log_mode_reports_the_head_baseline_in_a_repo() {
 
 // Run `rewind --log` on `dir` with extra flags. `during` runs while it is
 // up (after the first scan). Returns everything it printed.
+#[cfg(unix)] // stops rewind with `kill -INT` (see the top of the file)
 fn log_run(dir: &std::path::Path, flags: &[&str], during: impl FnOnce()) -> String {
     let child = Command::new(env!("CARGO_BIN_EXE_rewind"))
         .arg("--log")
@@ -187,14 +196,16 @@ fn log_run(dir: &std::path::Path, flags: &[&str], during: impl FnOnce()) -> Stri
     String::from_utf8_lossy(&out.stdout).to_string()
 }
 
+#[cfg(unix)] // stops rewind with `kill -INT` (see the top of the file)
 fn temp_dir(name: &str) -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!("rewind-cli-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    dir.canonicalize().unwrap()
+    dunce::canonicalize(&dir).unwrap()
 }
 
 #[test]
+#[cfg(unix)] // stops rewind with `kill -INT` (see the top of the file)
 fn history_survives_a_restart_and_offline_edits_are_found() {
     let dir = temp_dir("resume");
     std::fs::write(dir.join("a.txt"), "one\n").unwrap();
@@ -250,6 +261,7 @@ fn history_survives_a_restart_and_offline_edits_are_found() {
 }
 
 #[test]
+#[cfg(unix)] // stops rewind with `kill -INT` (see the top of the file)
 fn no_save_writes_nothing_and_resumes_nothing() {
     let dir = temp_dir("nosave");
     std::fs::write(dir.join("a.txt"), "one\n").unwrap();
@@ -284,6 +296,7 @@ fn no_save_writes_nothing_and_resumes_nothing() {
 }
 
 #[test]
+#[cfg(unix)] // stops rewind with `kill -INT` (see the top of the file)
 fn history_flags_are_validated_and_the_cap_prunes_old_sessions() {
     for (args, expect) in [
         (&["--max-history-mb"][..], "needs a number"),
@@ -317,6 +330,7 @@ fn history_flags_are_validated_and_the_cap_prunes_old_sessions() {
 }
 
 #[test]
+#[cfg(unix)] // stops rewind with `kill -INT` (see the top of the file)
 fn a_git_repo_gets_rewind_added_to_its_exclude_file_once() {
     if !git_ok() {
         eprintln!("skipped: git is not on PATH");

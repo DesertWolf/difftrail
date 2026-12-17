@@ -6,6 +6,11 @@
 // prints, so it exercises the worker thread, the debounce and the ignore rules
 // exactly as a user would.
 
+// These tests stop `rewind` with Ctrl+C, sent as the Unix signal SIGINT by
+// the `kill` command. Windows has no `kill` (and no simple way to send Ctrl+C
+// to another program), so they run on macOS and Linux only.
+#![cfg(unix)]
+
 use std::fs;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -16,7 +21,7 @@ fn temp_project(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("rewind-{name}-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
-    dir.canonicalize().unwrap()
+    dunce::canonicalize(&dir).unwrap()
 }
 
 // Start `rewind --log --no-diff <dir>`, run `act`, stop it with Ctrl+C

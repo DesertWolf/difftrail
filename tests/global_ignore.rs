@@ -4,6 +4,11 @@
 // Each test runs the real binary with HOME pointing at a throw-away folder,
 // so it never depends on (or touches) the real machine's git setup.
 
+// These tests stop `rewind` with Ctrl+C, sent as the Unix signal SIGINT by
+// the `kill` command. Windows has no `kill` (and no simple way to send Ctrl+C
+// to another program), so they run on macOS and Linux only.
+#![cfg(unix)]
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -14,7 +19,7 @@ fn temp_dir(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("rewind-{name}-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
-    dir.canonicalize().unwrap()
+    dunce::canonicalize(&dir).unwrap()
 }
 
 // Run `rewind --log --no-diff` on `project` with the given HOME, do `act`,

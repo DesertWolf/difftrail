@@ -284,12 +284,18 @@ pub fn shorten_path(path: &str, max: usize) -> String {
     if path.chars().count() <= max {
         return path.to_string();
     }
-    let parts: Vec<&str> = path.split('/').collect();
+    // Windows paths use `\` between folders; everywhere else it's `/`.
+    let sep = if cfg!(windows) && path.contains('\\') {
+        "\\"
+    } else {
+        "/"
+    };
+    let parts: Vec<&str> = path.split(sep).collect();
     let n = parts.len();
     // Try keeping the last k parts, starting with the most (k = n - 1).
     // `parts[n - k..]` is a slice: the last k items.
     for k in (1..n).rev() {
-        let candidate = format!("…/{}", parts[n - k..].join("/"));
+        let candidate = format!("…{sep}{}", parts[n - k..].join(sep));
         if candidate.chars().count() <= max {
             return candidate;
         }
