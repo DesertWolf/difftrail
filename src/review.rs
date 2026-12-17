@@ -9,6 +9,9 @@
 // Because old versions keep their marks too, scrolling back in time still
 // shows what you had reviewed back then.
 //
+// The same idea is used to DISMISS risk flags (`d`): "I've seen why this
+// version was flagged, it's fine." A new edit brings the flags back.
+//
 // Marks are saved next to the session's snapshots, in `marks.jsonl`: one line
 // per mark added or taken away. Loading replays the lines in order.
 
@@ -39,23 +42,42 @@ impl Mark {
     }
 }
 
+// What a mark says about the file version.
+// `rename_all = "snake_case"` writes `Reviewed` as "reviewed" in the file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MarkKind {
+    #[default]
+    Reviewed,
+    FlagsDismissed,
+}
+
 // One line of marks.jsonl: a mark was added (`reviewed: true`) or taken away.
 // `#[serde(flatten)]` writes the Mark's fields straight into this object, so a
 // line reads `{"path":"a.rs","hash":"…","reviewed":true,"time":"…"}`.
+// (`reviewed` is really "is this mark on?"; the name stayed from v0.2.0.)
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MarkEvent {
     #[serde(flatten)]
     pub mark: Mark,
     pub reviewed: bool,
     pub time: String, // RFC 3339, like snapshot times
+    // Lines written by v0.2.0 have no `kind`: `default` makes them Reviewed.
+    #[serde(default)]
+    pub kind: MarkKind,
 }
 
 impl MarkEvent {
     pub fn now(mark: Mark, reviewed: bool) -> MarkEvent {
+        MarkEvent::of_kind(MarkKind::Reviewed, mark, reviewed)
+    }
+
+    pub fn of_kind(kind: MarkKind, mark: Mark, on: bool) -> MarkEvent {
         MarkEvent {
             mark,
-            reviewed,
+            reviewed: on,
             time: chrono::Local::now().to_rfc3339(),
+            kind,
         }
     }
 }
@@ -64,6 +86,7 @@ impl MarkEvent {
 #[derive(Debug, Clone, Default)]
 pub struct Reviews {
     marks: HashSet<Mark>,
+    dismissed: HashSet<Mark>, // versions whose risk flags were dismissed
 }
 
 impl Reviews {
@@ -77,11 +100,20 @@ impl Reviews {
     }
 
     pub fn apply(&mut self, event: &MarkEvent) {
+        // Pick the set this event is about, then add to it or remove from it.
+        let set = match event.kind {
+            MarkKind::Reviewed => &mut self.marks,
+            MarkKind::FlagsDismissed => &mut self.dismissed,
+        };
         if event.reviewed {
-            self.marks.insert(event.mark.clone());
+            set.insert(event.mark.clone());
         } else {
-            self.marks.remove(&event.mark);
+            set.remove(&event.mark);
         }
+    }
+
+    pub fn is_dismissed(&self, mark: &Mark) -> bool {
+        self.dismissed.contains(mark)
     }
 
     pub fn is_reviewed(&self, mark: &Mark) -> bool {
@@ -126,6 +158,28 @@ mod tests {
         ];
         assert!(Reviews::from_events(&events).is_reviewed(&m));
         assert!(!Reviews::from_events(&events[..2]).is_reviewed(&m));
+    }
+
+    #[test]
+    fn dismissing_flags_is_separate_from_reviewing() {
+        let m = Mark::of(p("Cargo.toml"), Some("x"));
+        let mut reviews = Reviews::default();
+        reviews.apply(&MarkEvent::of_kind(
+            MarkKind::FlagsDismissed,
+            m.clone(),
+            true,
+        ));
+        assert!(reviews.is_dismissed(&m));
+        assert!(!reviews.is_reviewed(&m));
+        assert!(!reviews.is_dismissed(&Mark::of(p("Cargo.toml"), Some("y"))));
+    }
+
+    #[test]
+    fn lines_from_v0_2_0_without_a_kind_are_review_marks() {
+        let line =
+            r#"{"path":"a.rs","hash":null,"reviewed":true,"time":"2026-12-17T04:00:00+00:00"}"#;
+        let event: MarkEvent = serde_json::from_str(line).unwrap();
+        assert_eq!(event.kind, MarkKind::Reviewed);
     }
 
     #[test]

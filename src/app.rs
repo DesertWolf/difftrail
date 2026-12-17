@@ -9,7 +9,7 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use crate::diff::{FileDiff, diff_text};
 use crate::plural;
-use crate::review::{Mark, MarkEvent, Reviews};
+use crate::review::{Mark, MarkEvent, MarkKind, Reviews};
 use crate::risk::{self, Risk};
 use crate::snapshot::{ChangeKind, History, Snapshot};
 use crate::store::SavedInfo;
@@ -497,6 +497,7 @@ impl App {
             KeyCode::Char('M') => self.mark_turn_reviewed(),
             KeyCode::Char('n') => self.next_unreviewed(),
             KeyCode::Char('!') => self.next_flagged(),
+            KeyCode::Char('d') => self.toggle_dismissed(),
             _ => {}
         }
     }
@@ -600,13 +601,42 @@ impl App {
         }
     }
 
-    // `!`: select the next file in the list with a risk flag, wrapping around.
+    // Were this file's risk flags dismissed (`d`) for its version at the playhead?
+    pub fn flags_dismissed(&self, path: &Path) -> bool {
+        self.reviews.is_dismissed(&self.mark_for(path))
+    }
+
+    // `d`: dismiss the selected file's risk flags, or bring them back. Only
+    // for a file that has flags, so a stray `d` does nothing.
+    pub fn toggle_dismissed(&mut self) {
+        let files = self.files();
+        let Some(file) = files.get(self.selected) else {
+            return;
+        };
+        if file.risks.is_empty() {
+            return;
+        }
+        let mark = self.mark_for(&file.path);
+        let on = !self.reviews.is_dismissed(&mark);
+        let event = MarkEvent::of_kind(MarkKind::FlagsDismissed, mark, on);
+        self.reviews.apply(&event);
+        self.mark_events.push(event);
+        let text = if on {
+            "flags dismissed for this version (d to undo)"
+        } else {
+            "flags back"
+        };
+        self.set_notice(text.to_string(), false);
+    }
+
+    // `!`: select the next file in the list with a risk flag that hasn't been
+    // dismissed, wrapping around.
     pub fn next_flagged(&mut self) {
         let files = self.files();
         let count = files.len();
         let found = (1..=count)
             .map(|offset| (self.selected + offset) % count)
-            .find(|&row| !files[row].risks.is_empty());
+            .find(|&row| !files[row].risks.is_empty() && !self.flags_dismissed(&files[row].path));
         match found {
             Some(row) => {
                 self.selected = row;
@@ -1610,5 +1640,31 @@ mod tests {
         app.handle_key(key(KeyCode::Char('!')));
         assert_eq!(app.selected, 0);
         assert!(app.notice.as_ref().unwrap().text.contains("no flagged"));
+    }
+
+    #[test]
+    fn d_dismisses_a_files_flags_until_it_changes_again() {
+        let mut h = History::new();
+        h.record(Path::new("src/a.rs"), Some("fn a() {}\n".into()));
+        h.record(Path::new("Cargo.toml"), Some("[package]\n".into()));
+        let mut app = App::new(PathBuf::from("/proj"), h);
+        // Row 0 is Cargo.toml (flagged). `d` dismisses it, so `!` finds nothing.
+        app.handle_key(key(KeyCode::Char('d')));
+        assert!(app.flags_dismissed(Path::new("Cargo.toml")));
+        app.handle_key(key(KeyCode::Char('!')));
+        assert!(app.notice.as_ref().unwrap().text.contains("no flagged"));
+        let events = app.take_mark_events();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].kind, MarkKind::FlagsDismissed);
+        // A new edit brings the flag back.
+        app.apply(WatchMsg::Changed(
+            "Cargo.toml".into(),
+            Some("[deps]\n".into()),
+        ));
+        assert!(!app.flags_dismissed(Path::new("Cargo.toml")));
+        // `d` on a file without flags does nothing.
+        app.handle_key(key(KeyCode::Down)); // src/a.rs
+        app.handle_key(key(KeyCode::Char('d')));
+        assert!(app.take_mark_events().is_empty());
     }
 }

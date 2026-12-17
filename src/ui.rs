@@ -267,18 +267,21 @@ fn draw_file_list(frame: &mut Frame, area: Rect, app: &App, files: &[FileEntry])
                 (" ", GREEN)
             };
             // A red `!` right after it (and a red name) = a risky change.
-            let flagged = !f.risks.is_empty();
-            let (flag, name_style) = if flagged {
-                ("!", RED.add_modifier(Modifier::BOLD))
+            // Dismissed with `d`: a dim `!` and a normal name.
+            let (flag, flag_style, name_style) = if f.risks.is_empty() {
+                (" ", Style::new(), Style::new())
+            } else if app.flags_dismissed(&f.path) {
+                ("!", DIM, Style::new())
             } else {
-                (" ", Style::new())
+                let red = RED.add_modifier(Modifier::BOLD);
+                ("!", red, red)
             };
             let counts = format!(" +{} -{}", f.added, f.removed);
             let room = inner_width.saturating_sub(2 + counts.chars().count());
             let name = shorten_path(&f.path.display().to_string(), room);
             ListItem::new(Line::from(vec![
                 Span::styled(dot, dot_style),
-                Span::styled(flag, name_style),
+                Span::styled(flag, flag_style),
                 Span::styled(name, name_style),
                 Span::styled(format!(" +{}", f.added), GREEN),
                 Span::styled(format!(" -{}", f.removed), RED),
@@ -405,11 +408,18 @@ fn draw_diff(frame: &mut Frame, area: Rect, app: &App) {
     // `.scroll()` hides the first `app.scroll` of them.
     let mut lines: Vec<Line> = Vec::new();
     // Risk flags first, one per line, so they are the first thing you read.
+    // Dismissed ones stay visible, dimmed, so you still know why.
+    let dismissed = app.flags_dismissed(&current.path);
     for risk in &current.risks {
-        lines.push(Line::from(Span::styled(
-            format!("! {}", risk.describe()),
-            RED.add_modifier(Modifier::BOLD),
-        )));
+        let (text, style) = if dismissed {
+            (format!("! {} (dismissed)", risk.describe()), DIM)
+        } else {
+            (
+                format!("! {}", risk.describe()),
+                RED.add_modifier(Modifier::BOLD),
+            )
+        };
+        lines.push(Line::from(Span::styled(text, style)));
     }
     for hunk in &current.diff.hunks {
         lines.push(Line::from(Span::styled(hunk_header(hunk), CYAN)));
@@ -578,13 +588,13 @@ const HELP: &[(&str, &str)] = &[
     ("Shift+← →  H", "jump 10 snapshots back / forward"),
     ("Home", "first snapshot (pauses live)"),
     ("End  L", "newest snapshot, back to live"),
-    ("j  k", "scroll the diff down / up"),
+    ("j  k  g", "scroll the diff down / up / to the top"),
     ("PgDn  PgUp", "scroll the diff by 10"),
-    ("g", "scroll to the top"),
     ("[  ]", "previous / next turn (its last snapshot)"),
     ("v", "compare mode: step, turn, session"),
     ("m  M", "mark file / whole turn reviewed (✓)"),
     ("n  !", "next unreviewed / flagged (!) file"),
+    ("d", "dismiss this file's flags (until it changes)"),
     ("Tab", "show / hide the file list (narrow)"),
     ("?", "this help"),
     ("q  Esc  Ctrl+C", "quit"),
@@ -1191,6 +1201,26 @@ mod tests {
         let bang = (0..30).find(|&x| buf[(x, row)].symbol() == "!").unwrap();
         assert_eq!(buf[(bang, row)].fg, Color::Red);
         assert_eq!(buf[(bang + 1, row)].fg, Color::Red);
+    }
+
+    #[test]
+    fn dismissed_flags_are_dimmed_not_hidden() {
+        let mut app = App::new(PathBuf::from("/proj"), History::new());
+        app.history
+            .record(Path::new(".env"), Some("KEY=1\n".into()));
+        press(&mut app, KeyCode::Char('d'));
+        let screen = render(&app, 100, 24);
+        assert!(
+            screen.contains("! secrets file: may hold passwords or keys (dismissed)"),
+            "{screen}"
+        );
+        assert!(screen.contains(">●!.env +1 -0"), "{screen}");
+        let mut terminal = Terminal::new(TestBackend::new(100, 24)).unwrap();
+        terminal.draw(|f| draw(f, &app)).unwrap();
+        let buf = terminal.backend().buffer();
+        let bang = (0..30).find(|&x| buf[(x, 1)].symbol() == "!").unwrap();
+        assert!(buf[(bang, 1)].modifier.contains(Modifier::DIM));
+        assert_ne!(buf[(bang + 1, 1)].fg, Color::Red);
     }
 
     #[test]

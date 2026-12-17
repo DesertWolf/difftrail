@@ -98,14 +98,21 @@ file. It flags:
 
 - **Tests**: a test file deleted, tests removed, or tests switched off
   (`#[ignore]`, `it.skip`, `@pytest.mark.skip`, ...)
-- **Secrets**: `.env` files, keys and certificates, or something that looks
-  like a password, API key or token pasted into the code
+- **Secrets**: `.env` files, keys and certificates (always, by name), or a
+  value that looks like a real secret added to the code: a known token format
+  (`sk-…`, `ghp_…`, `github_pat_…`, `AKIA…`, `xoxb-…`, private key blocks), or
+  a long, space-free value given to a name like `password`, `token` or
+  `api_key`. Just mentioning the word "password" isn't flagged.
 - **CI**: GitHub Actions workflows and other pipeline files
 - **Dependencies**: `Cargo.toml`, `package.json`, lockfiles, `requirements.txt`, ...
 - **Deletions**: a deleted file, or 50 or more lines removed
 
-A flag means "look here", not "this is wrong". In `--log` mode the reasons are
-printed under each change.
+A flag means "look here", not "this is wrong", and Rewind leans towards
+flagging too much rather than too little. Once you've checked a flagged file,
+press `d` to dismiss its flags: the `!` turns dim and the reasons stay visible,
+marked "(dismissed)". Like review marks, a dismissal belongs to that version of
+the file, so a new edit brings the flags back, and dismissals are saved with
+the session. In `--log` mode the reasons are printed under each change.
 
 ## License
 
