@@ -1,8 +1,30 @@
 # Rewind
 
-Rewind watches a folder while an AI coding partner (Claude Code, opencode,
-Warp AI, ...) edits it. Every real change is saved as a snapshot, so you can
-review the diffs live as they happen or scroll back through the history.
+**A live, scrubbable timeline of everything your AI coding partner changes.**
+
+Rewind sits in a terminal next to Claude Code, opencode, Warp AI, Cursor or
+any other agent. Every time a file really changes, Rewind saves a snapshot and
+shows you the diff. Watch the edits roll in live, or scrub back through the
+session like a video to see exactly what happened, when, and in what order.
+Tick off what you've reviewed, get warned about risky changes, and put any file
+(or the whole project) back the way it was a few minutes ago.
+
+<!--
+  DEMO GIF GOES HERE. Record one (see docs/recording-a-demo.md), save it as
+  docs/demo.gif, then replace this comment with:
+  ![Rewind showing an AI agent's edits live](docs/demo.gif)
+-->
+
+- **Live view**: diffs appear as the AI saves files, no git commands needed.
+- **Timeline**: step or jump through every snapshot with the arrow keys.
+- **Turns**: edits are grouped into "turns" (bursts of work), so you can review
+  one step of the AI at a time.
+- **Review marks**: mark files as reviewed; a new edit clears the mark by itself.
+- **Risk flags**: deleted tests, secrets, CI files, dependency changes and big
+  deletions get a red `!`.
+- **Restore**: undo one file, or rewind every file to any point in the timeline.
+- **History on disk**: close it, reopen it, and the session is still there.
+- **Works with any agent**: it watches the files, so there's nothing to plug in.
 
 ## Install
 
@@ -12,12 +34,7 @@ review the diffs live as they happen or scroll back through the history.
 brew install DesertWolf/tap/rewind
 ```
 
-To update later, use the full name too:
-
-```sh
-brew upgrade DesertWolf/tap/rewind
-```
-
+Use the full name for updates too: `brew upgrade DesertWolf/tap/rewind`.
 (Homebrew has an unrelated app also called "rewind", so a plain
 `brew upgrade rewind` picks that one and fails.)
 
@@ -25,6 +42,13 @@ brew upgrade DesertWolf/tap/rewind
 
 ```sh
 curl --proto '=https' --tlsv1.2 -LsSf https://github.com/DesertWolf/rewind/releases/latest/download/rewind-tui-installer.sh | sh
+```
+
+**Debian / Ubuntu (.deb, x86_64)**
+
+```sh
+curl -LO https://github.com/DesertWolf/rewind/releases/latest/download/rewind_amd64.deb
+sudo apt install ./rewind_amd64.deb
 ```
 
 **Windows (PowerShell)**
@@ -37,27 +61,68 @@ Or download `rewind-tui-x86_64-pc-windows-msvc.zip` from the
 [latest release](https://github.com/DesertWolf/rewind/releases/latest) and put
 `rewind.exe` somewhere on your `PATH`. Rewind works best in Windows Terminal.
 
-**Debian / Ubuntu (.deb, x86_64)**
-
-```sh
-curl -LO https://github.com/DesertWolf/rewind/releases/latest/download/rewind_amd64.deb
-sudo apt install ./rewind_amd64.deb
-```
-
 **From source (Rust)**
 
 ```sh
-cargo install rewind-tui
+cargo install --git https://github.com/DesertWolf/rewind
 ```
 
-The crate is called `rewind-tui` because `rewind` was taken on crates.io;
-every install method gives you the `rewind` command.
+Every install method gives you the `rewind` command. Check it worked with
+`rewind --version`.
 
-## Use
+## Quick start
+
+1. Open a terminal in your project and start Rewind:
+
+   ```sh
+   cd my-project
+   rewind
+   ```
+
+2. In another terminal (or your editor), start your AI agent as usual and ask
+   it to change something.
+3. Watch the changes appear. The newest snapshot is always shown while you're
+   **live**.
+4. Press `←` to step back in time (this pauses live), `[` and `]` to jump
+   between turns, and `End` to go live again.
+5. Press `m` on each file you've checked, `!` to jump to anything flagged, and
+   `?` for every key.
+
+In a git project, Rewind compares against your last commit, so you also see
+what was already changed before you started. Otherwise it compares against the
+files as they were when Rewind started.
+
+Not in the mood for a full-screen app? `rewind --log` prints each change to
+the terminal instead.
+
+## Keys
+
+| Key | What it does |
+| --- | --- |
+| `↑` `↓` | select a file |
+| `←` `→` | step back / forward one snapshot |
+| `Shift+←` `Shift+→`, `H` | jump 10 snapshots back / forward |
+| `Home` | first snapshot (pauses live) |
+| `End`, `L` | newest snapshot, back to live |
+| `[` `]` | previous / next turn |
+| `j` `k` `g` | scroll the diff down / up / to the top (`PgDn` `PgUp`: by 10) |
+| `v` | compare mode: this step, this turn, or the whole session |
+| `m` | mark the file reviewed (press again to undo) |
+| `M` | mark every file in the current turn reviewed |
+| `n` | next file you haven't reviewed |
+| `!` | next flagged file |
+| `d` | dismiss the selected file's flags |
+| `r` | restore the selected file to the playhead (asks first) |
+| `R` | rewind every file to the playhead (asks first) |
+| `Tab` | show / hide the file list (narrow terminals) |
+| `?` | help |
+| `q`, `Esc`, `Ctrl+C` | quit |
+
+## Options
 
 ```sh
-rewind            # watch the current folder
-rewind path/to/project
+rewind                    # watch the current folder
+rewind path/to/project    # watch another folder
 ```
 
 | Option | What it does |
@@ -72,54 +137,30 @@ rewind path/to/project
 | `-h`, `--help` | list all options |
 | `-V`, `--version` | show the version |
 
-History is saved in a `.rewind/` folder inside the watched folder.
+History is saved in a `.rewind/` folder inside the watched folder. Add
+`.rewind/` to your `.gitignore`.
+
+## How it works
+
+### Turns
+
+AI agents work in bursts: edit, edit, edit, pause, think, edit again. Rewind
+starts a new **turn** after a short pause (3 seconds by default,
+`--turn-gap` to change it), so each turn is roughly one step of the AI's work.
+`[` and `]` jump between turns, and `v` switches the diff between "this
+snapshot", "this whole turn" and "the whole session".
 
 ### Reviewing changes
-
-While the AI works, tick off what you've checked:
-
-| Key | What it does |
-| --- | --- |
-| `m` | mark the selected file as reviewed (press again to undo) |
-| `M` | mark every file the AI touched in the current turn |
-| `n` | jump to the next file you haven't reviewed yet |
 
 Reviewed files get a green ✓ in the file list, and the list title counts them
 (`Changed files 3/7 ✓`). A mark belongs to the exact version you looked at: if
 the AI edits the file again, the ✓ goes away on its own, so new changes never
-hide behind an old mark. Marks are saved with the session history and come back
-when you reopen Rewind. Press `?` in the app for every key.
-
-### Restoring
-
-Press `r` to put the selected file back the way it was at the playhead: the
-version you're looking at, or, if the file had already been deleted by then,
-its last version before the delete (an undelete). Rewind always asks first,
-showing what would change (how many lines, or that it would re-create a
-deleted file) and, if the AI still looks mid-edit, a warning that it might
-overwrite your restore. Press `y` to go ahead; any other key cancels. The
-restore itself is saved as its own snapshot, so the diff header and timeline
-show where it came from.
-
-Press `R` to rewind **every** file to the playhead at once. Rewind looks at
-each file that changed after the playhead and plans what it would take to put
-it back: restore its earlier text, re-create it if it was deleted, or delete it
-if it didn't exist yet. Files that already match are skipped. The popup lists
-one line per file ("restore +3 -8", "re-create", "delete"), counts the deletions
-in red, and shows "... and N more" if the list is long. Press `y` to go ahead;
-any other key cancels. Each file gets its own "restored from" snapshot, and if
-one file can't be written the rest still go ahead and the failures are listed
-at the end.
-
-Tip: put the playhead at the end of a turn with `[` or `]` and press `R` to
-undo every turn after it. Changed your mind? A file deleted by `R` shows as
-deleted in the diff, and `r` on it brings it back.
+hide behind an old mark. Marks are saved with the session.
 
 ### Risky-change flags
 
 Some changes deserve a second look, so Rewind puts a red `!` next to the file
-and says why at the top of its diff. Press `!` to jump to the next flagged
-file. It flags:
+and says why at the top of its diff. It flags:
 
 - **Tests**: a test file deleted, tests removed, or tests switched off
   (`#[ignore]`, `it.skip`, `@pytest.mark.skip`, ...)
@@ -133,11 +174,56 @@ file. It flags:
 - **Deletions**: a deleted file, or 50 or more lines removed
 
 A flag means "look here", not "this is wrong", and Rewind leans towards
-flagging too much rather than too little. Once you've checked a flagged file,
-press `d` to dismiss its flags: the `!` turns dim and the reasons stay visible,
-marked "(dismissed)". Like review marks, a dismissal belongs to that version of
-the file, so a new edit brings the flags back, and dismissals are saved with
-the session. In `--log` mode the reasons are printed under each change.
+flagging too much rather than too little. Press `d` once you've checked a
+flagged file: the `!` turns dim and the reasons stay visible, marked
+"(dismissed)". A new edit brings the flags back. In `--log` mode the reasons
+are printed under each change.
+
+### Restoring
+
+`r` puts the selected file back the way it was at the playhead: the version
+you're looking at, or, if the file had been deleted by then, its last version
+before the delete. `R` does the same for **every** file that changed after the
+playhead: it restores older text, re-creates deleted files, and deletes files
+that didn't exist yet.
+
+Both ask first. The popup shows what would change (lines added and removed,
+files re-created or deleted) and warns you if the AI still looks mid-edit.
+Press `y` to go ahead; any other key cancels. Every restore is saved as its own
+snapshot, so you can undo it the same way.
+
+Tip: put the playhead at the end of a turn with `[` and press `R` to throw
+away everything the AI did after it.
+
+## How it compares
+
+There are a few other tools in this space, each with a different focus:
+
+| Tool | Focus |
+| --- | --- |
+| **Rewind** | A timeline you can scrub, live or after the fact, with turns, review marks, risk flags and restore. Works with any agent, no setup. |
+| [kizu](https://github.com/annenpolka/kizu) | Live diff with inline review comments that are fed back to Claude Code through hooks. |
+| [diffpane](https://github.com/Astro-Han/diffpane) | A minimal, zero-config live diff pane for AI coding agents. |
+| [agentdiff](https://github.com/codeprakhar25/agentdiff) | Records which AI agent wrote which line, in git (provenance rather than live review). |
+| `git diff` / your editor | Shows where you are now, but not the order things happened in or what changed and then changed back. |
+
+If you want to talk back to the agent from the diff, kizu is worth a look. If
+you want to see *how* the code got where it is, step by step, and undo any
+step, that's what Rewind is for.
+
+## Contributing
+
+Bug reports and ideas are welcome in
+[Issues](https://github.com/DesertWolf/rewind/issues). To build it yourself:
+
+```sh
+git clone https://github.com/DesertWolf/rewind
+cd rewind
+cargo test
+cargo run -- path/to/some/project
+```
+
+Releases are described in [RELEASING.md](RELEASING.md).
 
 ## License
 
