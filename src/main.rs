@@ -38,6 +38,7 @@ mod watcher;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Receiver;
@@ -55,7 +56,21 @@ const JOIN_TIMEOUT: Duration = Duration::from_secs(1);
 
 // `Result<T, E>` is Rust's way of saying "this might fail". `Box<dyn Error>`
 // means "any kind of error", which keeps this beginner-friendly.
-fn main() -> Result<(), Box<dyn std::error::Error>> {
+//
+// `main` itself only runs `run` and, if it failed, prints the error in plain
+// words (Rust's default would show debug output like `Os { code: 2, ... }`)
+// and exits with code 1, which tells scripts that something went wrong.
+fn main() -> ExitCode {
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            logmode::print_error(&e.to_string());
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run() -> Result<(), Box<dyn std::error::Error>> {
     // Arguments after the program name. `--log`, `--no-diff` are flags and
     // `--debug-log <file>` takes a value; the first other argument is the folder.
     let mut log_mode = false;
@@ -70,6 +85,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
+            "--help" | "-h" => {
+                logmode::print_help();
+                return Ok(());
+            }
+            "--version" | "-V" => {
+                logmode::print_version();
+                return Ok(());
+            }
             "--log" => log_mode = true,
             "--no-diff" => show_diff = false,
             "--baseline" => {
@@ -99,12 +122,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             // `args.next()` takes the word after the flag.
             "--debug-log" => debug_log = Some(args.next().ok_or("--debug-log needs a file name")?),
+            _ if arg.starts_with('-') => {
+                return Err(format!("unknown option '{arg}' (see rewind --help)").into());
+            }
             _ if path_arg.is_none() => path_arg = Some(arg),
-            _ => {}
+            _ => return Err(format!("only one folder can be watched, got '{arg}' too").into()),
         }
     }
     if let Some(file) = debug_log {
-        debuglog::init(std::path::Path::new(&file))?;
+        debuglog::init(std::path::Path::new(&file))
+            .map_err(|e| format!("--debug-log: can't write {file}: {e}"))?;
     }
     let root: PathBuf = path_arg
         .map(PathBuf::from)
@@ -113,7 +140,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // otherwise give me the success value".
     // `dunce` is like `canonicalize` but on Windows it avoids the odd
     // `\\?\C:\...` form, which git and people find hard to read.
-    let root = dunce::canonicalize(root)?;
+    let root = match dunce::canonicalize(&root) {
+        Ok(path) if path.is_dir() => path,
+        Ok(path) => return Err(format!("not a folder: {}", path.display()).into()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(format!("folder not found: {}", root.display()).into());
+        }
+        Err(e) => return Err(format!("can't open {}: {e}", root.display()).into()),
+    };
 
     // The stop flag is shared with the worker: setting it asks the thread to
     // finish. `Arc::clone` makes a second owner of the same flag (it does not

@@ -60,6 +60,8 @@ rewind path/to/project
 | `--new` | start a fresh session instead of resuming the last one |
 | `--no-save` | keep history in memory only |
 | `--max-history-mb <n>` | cap the saved history in `.rewind/` (default 200) |
+| `-h`, `--help` | list all options |
+| `-V`, `--version` | show the version |
 
 History is saved in a `.rewind/` folder inside the watched folder.
 
