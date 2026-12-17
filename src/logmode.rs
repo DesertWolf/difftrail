@@ -51,7 +51,7 @@ Options:
   --no-diff                  with --log: list changed files without their diffs
   --debug-log <file>         write debugging details to <file>
   -h, --help                 show this help
-  -V, --version              show the version",
+  -V, --version              show the version (also -v, -version, version)",
         version = env!("CARGO_PKG_VERSION")
     );
 }
