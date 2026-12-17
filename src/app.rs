@@ -9,6 +9,7 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use crate::diff::{FileDiff, diff_text};
 use crate::plural;
+use crate::restore::{self, OnDisk};
 use crate::review::{Mark, MarkEvent, MarkKind, Reviews};
 use crate::risk::{self, Risk};
 use crate::snapshot::{ChangeKind, History, Snapshot};
@@ -73,12 +74,39 @@ pub struct App {
     pub reviews: Reviews,
     // Marks changed since main.rs last asked, waiting to be saved.
     mark_events: Vec<MarkEvent>,
+    // `r` was pressed: waiting for `y` (confirm) or anything else (cancel).
+    pub pending_restore: Option<PendingRestore>,
 }
 
 pub struct Notice {
     pub text: String,
     pub is_error: bool, // errors are shown in red, other notices dim
     pub since: Instant,
+}
+
+// What `r` is offering to do, shown in the confirmation popup until the user
+// answers (see `start_restore` and `apply_restore`).
+pub struct PendingRestore {
+    pub path: PathBuf,
+    // The snapshot the text below came from (for "restore to #12" and, once
+    // written, the new snapshot's `restored_from`). 0 means the file's
+    // launch version, which has no snapshot of its own (see
+    // `History::restore_candidate`).
+    pub from_id: usize,
+    pub target: String,
+    // What this would do, already worked out: "+5 -12 lines", "re-create
+    // deleted file", or "overwrite" (the current file couldn't be read to
+    // compare, e.g. it's binary).
+    pub what: String,
+}
+
+// "#12", or "the launch version" for the special id 0 (see `PendingRestore`).
+fn version_label(from_id: usize) -> String {
+    if from_id == 0 {
+        "the launch version".to_string()
+    } else {
+        format!("#{from_id}")
+    }
 }
 
 // What the right-hand pane shows.
@@ -96,6 +124,9 @@ pub struct CurrentDiff {
     pub diff: FileDiff,
     // Risky things in this diff, shown above it (see risk.rs).
     pub risks: Vec<Risk>,
+    // `Some(id)` if this snapshot was made by `r` (restore): which snapshot
+    // it was restored from.
+    pub restored_from: Option<usize>,
 }
 
 impl App {
@@ -122,6 +153,7 @@ impl App {
             saved: None,
             reviews: Reviews::default(),
             mark_events: Vec::new(),
+            pending_restore: None,
         }
     }
 
@@ -451,6 +483,7 @@ impl App {
             turn: self.turn_position(),
             diff,
             risks,
+            restored_from: snap.and_then(|s| s.restored_from),
         })
     }
 
@@ -459,6 +492,16 @@ impl App {
     pub fn handle_key(&mut self, key: KeyEvent) {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+        // The restore confirmation is modal too: `y` confirms, any other key
+        // cancels (Ctrl+C still quits), like the help popup just below.
+        if let Some(pending) = self.pending_restore.take() {
+            match key.code {
+                KeyCode::Char('y') => self.apply_restore(pending),
+                KeyCode::Char('c') if ctrl => self.quit(),
+                _ => {} // cancelled: `pending` is already dropped
+            }
+            return;
+        }
         // While the help popup is open, any key just closes it
         // (Ctrl+C still quits).
         if self.show_help {
@@ -498,6 +541,7 @@ impl App {
             KeyCode::Char('n') => self.next_unreviewed(),
             KeyCode::Char('!') => self.next_flagged(),
             KeyCode::Char('d') => self.toggle_dismissed(),
+            KeyCode::Char('r') => self.start_restore(),
             _ => {}
         }
     }
@@ -647,6 +691,65 @@ impl App {
         }
     }
 
+    // ---- restore (`r`) ----
+
+    // `r`: work out what restoring the selected file would do, and open the
+    // confirmation popup for it. Never writes anything by itself; see
+    // `apply_restore` for that. Reads the real file on disk to decide, since
+    // it can differ from what History remembers (an edit made outside
+    // Rewind, say).
+    pub fn start_restore(&mut self) {
+        let Some(path) = self
+            .listed_paths()
+            .get(self.selected)
+            .map(|p| p.to_path_buf())
+        else {
+            return;
+        };
+        let Some((target, from_id)) = self
+            .history
+            .restore_candidate(&path, self.playhead_id())
+            .map(|(text, id)| (text.to_string(), id))
+        else {
+            self.set_notice("nothing to restore".to_string(), false);
+            return;
+        };
+        let what = match restore::read(&self.root, &path) {
+            OnDisk::Text(current) if current == target => {
+                self.set_notice(format!("already matches {}", version_label(from_id)), false);
+                return;
+            }
+            OnDisk::Text(current) => {
+                let d = diff_text(&current, &target);
+                format!("+{} -{} lines", d.added, d.removed)
+            }
+            OnDisk::Missing => "re-create deleted file".to_string(),
+            OnDisk::Unreadable => "overwrite".to_string(),
+        };
+        self.pending_restore = Some(PendingRestore {
+            path,
+            from_id,
+            target,
+            what,
+        });
+    }
+
+    // `y` on the restore popup: write the file, then record it as its own
+    // labeled snapshot (so the diff header and timeline can say where it
+    // came from), and jump to it live. The watcher will notice the same
+    // write on disk afterwards, but by then History already has these
+    // contents as the latest, so it is ignored as "no change": one restore
+    // makes exactly one snapshot.
+    fn apply_restore(&mut self, pending: PendingRestore) {
+        if let Err(e) = restore::write_file(&self.root, &pending.path, &pending.target) {
+            self.set_notice(format!("restore failed: {e}"), true);
+            return;
+        }
+        self.history
+            .record_restore(&pending.path, Some(pending.target), pending.from_id);
+        self.go_live();
+    }
+
     pub fn quit(&mut self) {
         self.should_quit = true;
     }
@@ -757,6 +860,7 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
     use std::path::Path;
 
     fn key(code: KeyCode) -> KeyEvent {
@@ -1666,5 +1770,157 @@ mod tests {
         app.handle_key(key(KeyCode::Down)); // src/a.rs
         app.handle_key(key(KeyCode::Char('d')));
         assert!(app.take_mark_events().is_empty());
+    }
+
+    // ---- restore (`r`) ----
+
+    // a.txt: "one" (start) -> #1 "two" -> #2 "three". `root` is a real, empty
+    // temp folder: restore actually touches disk, unlike the rest of App.
+    fn restore_app(root: &Path) -> App {
+        let mut h = History::new();
+        h.set_start(PathBuf::from("a.txt"), "one\n".into());
+        h.finish_baseline(crate::snapshot::BaselineSource::Start);
+        h.record(Path::new("a.txt"), Some("two\n".into())); // #1
+        h.record(Path::new("a.txt"), Some("three\n".into())); // #2
+        App::new(root.to_path_buf(), h)
+    }
+
+    #[test]
+    fn r_then_n_cancels_and_writes_nothing() {
+        let root = crate::git::tests::temp("restore-cancel");
+        fs::write(root.join("a.txt"), "three\n").unwrap();
+        let mut app = restore_app(&root);
+        app.set_playhead(0); // #1: "two"
+        app.handle_key(key(KeyCode::Char('r')));
+        assert!(app.pending_restore.is_some());
+        app.handle_key(key(KeyCode::Char('n'))); // any key but `y` cancels
+        assert!(app.pending_restore.is_none());
+        assert_eq!(fs::read_to_string(root.join("a.txt")).unwrap(), "three\n");
+        assert_eq!(app.history.snapshots.len(), 2);
+    }
+
+    #[test]
+    fn r_then_y_writes_and_records_one_snapshot_with_restored_from() {
+        let root = crate::git::tests::temp("restore-confirm");
+        fs::write(root.join("a.txt"), "three\n").unwrap();
+        let mut app = restore_app(&root);
+        app.set_playhead(0); // #1: "two"
+        app.live = false;
+        app.handle_key(key(KeyCode::Char('r')));
+        let pending = app.pending_restore.as_ref().unwrap();
+        assert_eq!(pending.from_id, 1);
+        assert_eq!(pending.what, "+1 -1 lines");
+        app.handle_key(key(KeyCode::Char('y')));
+        assert!(app.pending_restore.is_none());
+        assert_eq!(fs::read_to_string(root.join("a.txt")).unwrap(), "two\n");
+        assert_eq!(app.history.snapshots.len(), 3);
+        let snap = app.history.snapshots.last().unwrap();
+        assert_eq!(snap.restored_from, Some(1));
+        assert_eq!(snap.contents.as_deref(), Some("two\n"));
+        // Restoring goes live, so you see the result.
+        assert!(app.live);
+        assert_eq!(app.playhead, 2);
+    }
+
+    #[test]
+    fn restoring_then_the_watcher_seeing_the_same_text_adds_no_second_snapshot() {
+        let root = crate::git::tests::temp("restore-dedup");
+        fs::write(root.join("a.txt"), "three\n").unwrap();
+        let mut app = restore_app(&root);
+        app.set_playhead(0); // #1: "two"
+        app.handle_key(key(KeyCode::Char('r')));
+        app.handle_key(key(KeyCode::Char('y')));
+        assert_eq!(app.history.snapshots.len(), 3);
+        // The watcher notices the write afterwards and reports the same text.
+        assert!(!app.apply(WatchMsg::Changed("a.txt".into(), Some("two\n".into()))));
+        assert_eq!(app.history.snapshots.len(), 3, "still just one snapshot");
+    }
+
+    #[test]
+    fn restore_undeletes_the_files_last_version() {
+        let root = crate::git::tests::temp("restore-undelete");
+        let mut h = History::new();
+        h.record(Path::new("a.txt"), Some("one\n".into())); // #1
+        h.record(Path::new("a.txt"), Some("two\n".into())); // #2
+        h.record(Path::new("a.txt"), None); // #3: deleted
+        let mut app = App::new(root.clone(), h); // the file is really gone too
+        app.handle_key(key(KeyCode::Char('r')));
+        let pending = app.pending_restore.as_ref().unwrap();
+        assert_eq!(pending.from_id, 2);
+        assert_eq!(pending.target, "two\n");
+        assert_eq!(pending.what, "re-create deleted file");
+        app.handle_key(key(KeyCode::Char('y')));
+        assert_eq!(fs::read_to_string(root.join("a.txt")).unwrap(), "two\n");
+        let snap = app.history.snapshots.last().unwrap();
+        assert_eq!(snap.kind, ChangeKind::Created);
+        assert_eq!(snap.restored_from, Some(2));
+    }
+
+    #[test]
+    fn restore_undeletes_the_launch_version_when_there_was_never_a_snapshot_with_contents() {
+        let root = crate::git::tests::temp("restore-undelete-launch");
+        let mut h = History::new();
+        h.set_start(PathBuf::from("a.txt"), "launch\n".into());
+        h.finish_baseline(crate::snapshot::BaselineSource::Start);
+        // Deleted right away: the only snapshot of a.txt is the delete
+        // itself, so there is no snapshot id to undelete to, only the
+        // launch version.
+        h.record(Path::new("a.txt"), None); // #1
+        let mut app = App::new(root.clone(), h); // the file is really gone too
+        app.handle_key(key(KeyCode::Char('r')));
+        let pending = app.pending_restore.as_ref().unwrap();
+        assert_eq!(pending.from_id, 0);
+        assert_eq!(pending.target, "launch\n");
+        assert_eq!(pending.what, "re-create deleted file");
+        app.handle_key(key(KeyCode::Char('y')));
+        assert_eq!(fs::read_to_string(root.join("a.txt")).unwrap(), "launch\n");
+        let snap = app.history.snapshots.last().unwrap();
+        assert_eq!(snap.kind, ChangeKind::Created);
+        assert_eq!(snap.restored_from, Some(0));
+    }
+
+    #[test]
+    fn restore_says_already_matches_and_writes_nothing() {
+        let root = crate::git::tests::temp("restore-matches");
+        fs::write(root.join("a.txt"), "two\n").unwrap();
+        let mut app = restore_app(&root);
+        app.set_playhead(0); // #1: "two", same as disk already
+        app.handle_key(key(KeyCode::Char('r')));
+        assert!(app.pending_restore.is_none());
+        assert!(
+            app.notice
+                .as_ref()
+                .unwrap()
+                .text
+                .contains("already matches #1")
+        );
+        assert_eq!(app.history.snapshots.len(), 2);
+    }
+
+    #[test]
+    fn restore_says_nothing_to_restore_for_a_file_with_no_snapshot() {
+        use crate::snapshot::BaselineSource;
+        let root = crate::git::tests::temp("restore-no-snapshot");
+        // Session mode, git baseline: b.txt is pre-existing (deleted from
+        // disk before launch) and has no snapshot of its own.
+        let mut h = History::new();
+        h.set_start("a.txt".into(), "edited\n".into());
+        h.set_git_baseline("a.txt".into(), "committed\n".into());
+        h.set_git_baseline("b.txt".into(), "was here\n".into());
+        h.finish_baseline(BaselineSource::Git {
+            head: "a1b2c3d".into(),
+        });
+        let mut app = App::new(root, h);
+        app.mode = CompareMode::Session;
+        app.selected = 1; // b.txt
+        app.handle_key(key(KeyCode::Char('r')));
+        assert!(app.pending_restore.is_none());
+        assert!(
+            app.notice
+                .as_ref()
+                .unwrap()
+                .text
+                .contains("nothing to restore")
+        );
     }
 }
