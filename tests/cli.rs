@@ -22,7 +22,7 @@ fn run(args: &[&str]) -> (bool, String) {
 
 #[test]
 fn version_and_help_print_and_exit() {
-    for flag in ["--version", "-V"] {
+    for flag in ["--version", "-V", "-v", "-version", "version"] {
         let out = Command::new(env!("CARGO_BIN_EXE_difftrail"))
             .arg(flag)
             .output()

@@ -133,7 +133,7 @@ difftrail path/to/project    # watch another folder
 | `--no-save` | keep history in memory only |
 | `--max-history-mb <n>` | cap the saved history in `.difftrail/` (default 200) |
 | `-h`, `--help` | list all options |
-| `-V`, `--version` | show the version |
+| `-V`, `--version` | show the version (also `-v`, `-version`, or just `difftrail version`) |
 
 History is saved in a `.difftrail/` folder inside the watched folder. In a git
 project, difftrail adds it to `.git/info/exclude` so it never shows up in
