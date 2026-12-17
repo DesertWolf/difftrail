@@ -201,22 +201,66 @@ pub fn is_secrets_path(path: &Path) -> bool {
     env_file || key_file || known || named
 }
 
-// A line that seems to contain a secret: a private key, an AWS key id, or
-// something like `api_key = "…"` with a long quoted value.
+// Does an added line seem to contain a real secret? Two ways to tell:
+//
+//   1. It contains a token in a well-known format: a private key block, an
+//      AWS key id, a GitHub / OpenAI / Anthropic / Stripe / Slack / Google /
+//      GitLab key. These prefixes are rare in ordinary code, so they're a
+//      strong sign.
+//   2. A secret-sounding NAME (password, token, api_key, ...) is given a
+//      quoted VALUE that looks like a real key or password: no spaces, long
+//      enough, and not a placeholder like "your-key-here".
+//
+// The word "password" on its own (in a comment, an error message, a field
+// name) is NOT enough: that's what made ordinary code light up before.
+// When in doubt we still lean towards flagging, since a flag can be
+// dismissed with `d` but a missed secret can't be taken back.
 fn looks_like_secret(line: &str) -> bool {
-    if line.contains("PRIVATE KEY-----") {
+    has_known_token(line) || has_secret_assignment(line)
+}
+
+// The end of a "BEGIN ... PRIVATE KEY" line of a key file. Written in two
+// pieces so this source file doesn't contain the marker itself.
+const PEM_MARK: &str = concat!("PRIVATE KEY", "-----");
+
+// Token formats: (prefix, how many key characters must follow it).
+const TOKEN_PREFIXES: &[(&str, usize)] = &[
+    ("ghp_", 30),        // GitHub personal access token (classic)
+    ("gho_", 30),        // GitHub OAuth token
+    ("ghu_", 30),        // GitHub user-to-server token
+    ("ghs_", 30),        // GitHub server-to-server token
+    ("ghr_", 30),        // GitHub refresh token
+    ("github_pat_", 20), // GitHub fine-grained token
+    ("glpat-", 20),      // GitLab
+    ("sk-", 20),         // OpenAI, Anthropic (sk-ant-...), and others
+    ("sk_live_", 16),    // Stripe
+    ("rk_live_", 16),    // Stripe restricted key
+    ("xoxb-", 10),       // Slack bot token
+    ("xoxp-", 10),       // Slack user token
+    ("xoxa-", 10),       // Slack app token
+    ("AIza", 30),        // Google API key
+];
+
+fn has_known_token(line: &str) -> bool {
+    if line.contains(PEM_MARK) || has_aws_key_id(line) {
         return true;
     }
-    if has_aws_key_id(line) {
-        return true;
-    }
-    let lower = line.to_lowercase();
-    let names = [
-        "password", "passwd", "secret", "api_key", "apikey", "api-key", "token",
-    ];
-    let has_name = names.iter().any(|n| lower.contains(n));
-    let has_assign = lower.contains('=') || lower.contains(':');
-    has_name && has_assign && longest_quoted(line) >= 12
+    TOKEN_PREFIXES.iter().any(|(prefix, min)| {
+        // `match_indices` finds every place the prefix occurs.
+        line.match_indices(prefix).any(|(i, _)| {
+            // Count the key characters right after the prefix.
+            let key_chars = line[i + prefix.len()..]
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+                .count();
+            // The prefix must start a word: "task-runner" is not "sk-".
+            let starts_word = line[..i]
+                .chars()
+                .next_back()
+                .is_none_or(|c| !c.is_ascii_alphanumeric());
+            starts_word && key_chars >= *min
+        })
+    })
 }
 
 // AWS access key ids look like `AKIA` + 16 capital letters or digits.
@@ -231,18 +275,115 @@ fn has_aws_key_id(line: &str) -> bool {
     })
 }
 
-// The length of the longest "…" or '…' string on the line.
-fn longest_quoted(line: &str) -> usize {
-    let mut longest = 0;
-    for quote in ['"', '\''] {
-        // Splitting on the quote: the odd-numbered pieces are inside quotes.
-        for (i, piece) in line.split(quote).enumerate() {
-            if i % 2 == 1 {
-                longest = longest.max(piece.chars().count());
-            }
-        }
+// Names that hold secrets. Compared with the name lower-cased and `-` turned
+// into `_`, so `API-KEY`, `apiKey` and `api_key` all match something here.
+const SECRET_NAMES: &[&str] = &[
+    "password",
+    "passwd",
+    "pwd",
+    "secret",
+    "token",
+    "api_key",
+    "apikey",
+    "access_key",
+    "accesskey",
+    "private_key",
+    "privatekey",
+    "auth_key",
+    "credential",
+];
+
+// Values that are obviously not real secrets.
+const PLACEHOLDERS: &[&str] = &[
+    "your",
+    "example",
+    "sample",
+    "changeme",
+    "change_me",
+    "xxx",
+    "***",
+    "...",
+    "<",
+    "${",
+    "{{",
+    "env(",
+    "todo",
+    "dummy",
+    "placeholder",
+    "redacted",
+];
+
+// `NAME = "value"`, `NAME: "value"` or `"NAME": "value"` where NAME sounds
+// secret and the value looks real.
+fn has_secret_assignment(line: &str) -> bool {
+    let Some((name, rest)) = split_assignment(line) else {
+        return false;
+    };
+    let name = name.to_lowercase().replace('-', "_");
+    if !SECRET_NAMES.iter().any(|s| name.contains(s)) {
+        return false;
     }
-    longest
+    match first_quoted(rest) {
+        Some(value) => looks_like_a_real_value(value),
+        None => false,
+    }
+}
+
+// Split at the first `=` or `:` that assigns something (not `==`, `::`, `!=`,
+// `<=`, `>=`). Returns the NAME just before it (the last word on the left)
+// and everything after it.
+fn split_assignment(line: &str) -> Option<(&str, &str)> {
+    let bytes = line.as_bytes();
+    for (i, &b) in bytes.iter().enumerate() {
+        if b != b'=' && b != b':' {
+            continue;
+        }
+        let prev = if i > 0 { bytes[i - 1] } else { b' ' };
+        let next = bytes.get(i + 1).copied().unwrap_or(b' ');
+        let doubled = next == b || prev == b;
+        let comparison = b == b'=' && matches!(prev, b'!' | b'<' | b'>');
+        if doubled || comparison {
+            continue;
+        }
+        let left = line[..i].trim_end().trim_end_matches(['"', '\'']);
+        // The last word on the left: letters, digits, `_`, `-` and `.`.
+        // (`char_indices` gives byte positions, and `len_utf8` steps over a
+        // whole character: slicing in the middle of `●` would panic.)
+        let start = left
+            .char_indices()
+            .rev()
+            .find(|(_, c)| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')))
+            .map(|(p, c)| p + c.len_utf8())
+            .unwrap_or(0);
+        return Some((&left[start..], &line[i + 1..]));
+    }
+    None
+}
+
+// The first "…" or '…' string in `text`.
+fn first_quoted(text: &str) -> Option<&str> {
+    let start = text.find(['"', '\''])?;
+    let quote = text[start..].chars().next()?;
+    let inner = &text[start + 1..];
+    let end = inner.find(quote)?;
+    // In `"a = \"b\""` (a string inside a string) the value ends in `\`.
+    Some(inner[..end].trim_end_matches('\\'))
+}
+
+// Long enough, no spaces, not a placeholder, and either has a digit or
+// symbol mixed in, or is long (20+). "hunter2" is too short; "release notes"
+// has a space; "s3cr3t-Passw0rd!" and a 40-character key both count.
+fn looks_like_a_real_value(value: &str) -> bool {
+    let lower = value.to_lowercase();
+    if value.chars().count() < 8
+        || value.chars().any(char::is_whitespace)
+        || PLACEHOLDERS.iter().any(|p| lower.contains(p))
+    {
+        return false;
+    }
+    let has_letter = value.chars().any(|c| c.is_ascii_alphabetic());
+    let has_other = value.chars().any(|c| !c.is_ascii_alphabetic());
+    (has_letter && has_other) || value.chars().count() >= 20
 }
 
 // ---- CI and dependencies ----
@@ -387,21 +528,85 @@ mod tests {
         assert_eq!(risks(".env", "", Some("A=1\n")), [Risk::SecretsFile]);
     }
 
+    // Test secrets are glued together at run time, so this file itself
+    // doesn't contain anything that looks like a key.
+    fn glue(parts: &[&str]) -> String {
+        parts.concat()
+    }
+
+    fn secret(line: &str) -> bool {
+        risks("src/a.rs", "", Some(&format!("{line}\n"))) == [Risk::SecretAdded]
+    }
+
     #[test]
-    fn a_secret_pasted_into_code_is_flagged() {
-        let key = "const API_KEY: &str = \"sk_live_0123456789abcdef\";\n";
-        assert_eq!(risks("src/a.rs", "", Some(key)), [Risk::SecretAdded]);
-        let aws = "aws_access_key_id = AKIAABCDEFGHIJKLMNOP\n";
-        assert_eq!(risks("conf.ini", "", Some(aws)), [Risk::SecretAdded]);
-        let pem = "-----BEGIN RSA PRIVATE KEY-----\n";
-        assert_eq!(risks("notes.txt", "", Some(pem)), [Risk::SecretAdded]);
-        // A short or missing value is not a secret.
-        for line in [
-            "password: String,\n",
-            "let token = \"abc\";\n",
-            "// secret sauce\n",
-        ] {
-            assert!(risks("src/a.rs", "", Some(line)).is_empty(), "{line}");
+    fn real_looking_secrets_are_flagged() {
+        let found = [
+            // Known token formats, wherever they are.
+            glue(&["const KEY: &str = \"", "sk_", "live_0123456789abcdef\";"]),
+            glue(&[
+                "client = Client(\"",
+                "sk-",
+                "ant-api03-AbCdEf0123456789xyz\")",
+            ]),
+            glue(&["# token ", "ghp_", "0123456789abcdefghijABCDEFGHIJxyz1"]),
+            glue(&["aws_access_key_id = ", "AKIA", "ABCDEFGHIJKLMNOP"]),
+            glue(&["-----BEGIN RSA ", "PRIVATE KEY", "-----"]),
+            glue(&["SLACK = '", "xoxb-", "1234567890-abcdefghij'"]),
+            // A secret-sounding name with a real-looking value.
+            glue(&["password = \"", "s3cr3t-Passw0rd!\""]),
+            glue(&["DB_PASSWORD: '", "hunter2hunter2'"]),
+            glue(&["\"apiKey\": \"", "9f8e7d6c5b4a39281706\","]),
+            glue(&["let api_token = \"", "AbCdEfGhIjKlMnOpQrStUv\";"]),
+        ];
+        for line in &found {
+            assert!(secret(line), "should be flagged: {line}");
+        }
+    }
+
+    #[test]
+    fn ordinary_code_that_mentions_secrets_is_not_flagged() {
+        let fine = [
+            // The word alone: comments, messages, types, fields.
+            "// secret sauce",
+            "password: String,",
+            "let token = next_token(&input);",
+            "assert!(screen.contains(\"! secrets file: may hold passwords or keys\"));",
+            "Risk::SecretsFile => \"secrets file: may hold passwords or keys\".to_string(),",
+            "eprintln!(\"wrong password: try again\");",
+            // Values that are too short, have spaces, or are placeholders.
+            "let token = \"abc\";",
+            "password = \"hunter2\"",
+            "API_KEY = \"your-api-key-here\"",
+            "secret: \"${SECRET_FROM_ENV}\"",
+            "token = \"<paste token here>\"",
+            "PASSWORD=\"changeme123\"",
+            // Not an assignment to a secret name.
+            "if password == \"x9y8z7w6v5\" {",
+            "let tokenizer_name = \"bert base\";",
+            // Looks like a prefix, but inside another word or too short.
+            "let task-runner = 1;",
+            "risk-assessment-2026",
+        ];
+        for line in fine {
+            assert!(!secret(line), "should not be flagged: {line}");
+        }
+    }
+
+    #[test]
+    fn rewinds_own_source_is_not_flagged_as_secrets() {
+        // `include_str!` pastes a file's text in when the test is built.
+        let files = [
+            ("src/app.rs", include_str!("app.rs")),
+            ("src/main.rs", include_str!("main.rs")),
+            ("src/risk.rs", include_str!("risk.rs")),
+            ("src/review.rs", include_str!("review.rs")),
+            ("src/store.rs", include_str!("store.rs")),
+            ("src/ui.rs", include_str!("ui.rs")),
+            ("src/logmode.rs", include_str!("logmode.rs")),
+        ];
+        for (path, text) in files {
+            let found = risks(path, "", Some(text));
+            assert!(!found.contains(&Risk::SecretAdded), "{path}: {found:?}");
         }
     }
 
