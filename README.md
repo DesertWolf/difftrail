@@ -18,6 +18,16 @@ brew install DesertWolf/tap/rewind
 curl --proto '=https' --tlsv1.2 -LsSf https://github.com/DesertWolf/rewind/releases/latest/download/rewind-tui-installer.sh | sh
 ```
 
+**Windows (PowerShell)**
+
+```powershell
+powershell -ExecutionPolicy Bypass -c "irm https://github.com/DesertWolf/rewind/releases/latest/download/rewind-tui-installer.ps1 | iex"
+```
+
+Or download `rewind-tui-x86_64-pc-windows-msvc.zip` from the
+[latest release](https://github.com/DesertWolf/rewind/releases/latest) and put
+`rewind.exe` somewhere on your `PATH`. Rewind works best in Windows Terminal.
+
 **Debian / Ubuntu (.deb, x86_64)**
 
 ```sh

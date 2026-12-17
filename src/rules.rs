@@ -232,6 +232,13 @@ mod tests {
     use super::*;
     use std::fs;
 
+    // A relative path with `/` between folders on every system, so the
+    // expected names in these tests read the same on Windows.
+    fn slash(path: &Path) -> String {
+        let parts: Vec<_> = path.iter().map(|p| p.to_string_lossy()).collect();
+        parts.join("/")
+    }
+
     #[test]
     fn temp_names() {
         for name in [
@@ -337,7 +344,7 @@ mod tests {
         }
         let mut found = Vec::new();
         walk_files(&root, false, |p| {
-            found.push(p.strip_prefix(&root).unwrap().display().to_string())
+            found.push(slash(p.strip_prefix(&root).unwrap()))
         });
         found.sort();
         assert_eq!(
@@ -399,7 +406,7 @@ mod tests {
         }
         let mut found = Vec::new();
         walk_files(&root, false, |p| {
-            found.push(p.strip_prefix(&root).unwrap().display().to_string())
+            found.push(slash(p.strip_prefix(&root).unwrap()))
         });
         assert_eq!(found, ["keep.rs"]);
         let _ = fs::remove_dir_all(&root);
@@ -416,7 +423,7 @@ mod tests {
         fs::write(root.join("target/debug/a"), "x").unwrap();
         let mut found = Vec::new();
         walk_files(&root, false, |p| {
-            found.push(p.strip_prefix(&root).unwrap().display().to_string())
+            found.push(slash(p.strip_prefix(&root).unwrap()))
         });
         found.sort();
         assert_eq!(found, [".gitignore", "target/debug/a"]);

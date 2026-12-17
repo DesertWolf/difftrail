@@ -36,7 +36,9 @@ GitHub builds everything and makes the release page.
 
 4. Watch the **Actions** tab. When it's green, the release page has:
    - Mac and Linux downloads (`.tar.xz`, Apple Silicon + Intel, x86_64 + ARM Linux)
-   - `rewind-tui-installer.sh` (the `curl ... | sh` installer)
+   - a Windows download (`.zip`, x86_64)
+   - `rewind-tui-installer.sh` (the `curl ... | sh` installer for Mac/Linux)
+   - `rewind-tui-installer.ps1` (the PowerShell installer for Windows)
    - `rewind_amd64.deb` (Debian/Ubuntu)
    - and the Homebrew formula is pushed to `DesertWolf/homebrew-tap`.
 5. **(Optional) crates.io:** `cargo publish` on your Mac. A version can never be

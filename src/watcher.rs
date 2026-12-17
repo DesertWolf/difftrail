@@ -423,6 +423,15 @@ impl Debounce {
 
     // Note the paths of one notify event that we care about.
     fn add(&mut self, event: &notify::Event) {
+        // On Linux, notify also reports files being opened or closed
+        // ("access" events). Those aren't changes. Worse, reading a
+        // .gitignore below (to check a path) opens it, which reports an
+        // access event for .gitignore, which makes us read it again... so a
+        // project with a .gitignore never went quiet and nothing was
+        // recorded. Writes still arrive as "modify" events.
+        if matches!(event.kind, notify::EventKind::Access(_)) {
+            return;
+        }
         for path in &event.paths {
             // A path outside the root (odd symlink, renamed parent): note it
             // in the debug log and move on. Never panic on a strange path.
@@ -466,6 +475,30 @@ mod tests {
             }
         }
         got
+    }
+
+    #[test]
+    fn opening_a_file_is_not_a_change() {
+        use notify::event::{AccessKind, AccessMode, CreateKind, EventKind};
+        let dir = std::env::temp_dir().join(format!("rewind-access-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(".gitignore"), "build/\n").unwrap();
+        let mut debounce = Debounce::new(&dir);
+
+        let opened = notify::Event::new(EventKind::Access(AccessKind::Open(AccessMode::Any)))
+            .add_path(dir.join(".gitignore"));
+        debounce.add(&opened);
+        assert!(debounce.pending.is_empty());
+
+        let created =
+            notify::Event::new(EventKind::Create(CreateKind::File)).add_path(dir.join("a.txt"));
+        debounce.add(&created);
+        assert_eq!(
+            debounce.take().into_iter().collect::<Vec<_>>(),
+            [PathBuf::from("a.txt")]
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -566,7 +599,9 @@ mod tests {
             .iter()
             .map(|f| {
                 (
-                    f.path.display().to_string(),
+                    // `/` between folders on every system, so the expected
+                    // names below read the same on Windows.
+                    f.path.to_string_lossy().replace('\\', "/"),
                     f.added,
                     f.removed,
                     f.pre_existing,
