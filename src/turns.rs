@@ -33,7 +33,7 @@ pub const DEFAULT_GAP: Duration = Duration::from_secs(3);
 // gap" instead of panicking: a clock jump never starts a turn.
 pub fn is_gap(prev: &Snapshot, next: &Snapshot, gap: Duration) -> bool {
     // Changes found when a saved session was reopened are never part of the
-    // turn before them, however soon after it Rewind was started again.
+    // turn before them, however soon after it difftrail was started again.
     if next.offline && !prev.offline {
         return true;
     }

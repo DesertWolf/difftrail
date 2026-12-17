@@ -9,7 +9,7 @@
 use std::process::{Command, Stdio};
 
 fn run(args: &[&str]) -> (bool, String) {
-    let out = Command::new(env!("CARGO_BIN_EXE_rewind"))
+    let out = Command::new(env!("CARGO_BIN_EXE_difftrail"))
         .args(args)
         .stdin(Stdio::null())
         .output()
@@ -23,7 +23,7 @@ fn run(args: &[&str]) -> (bool, String) {
 #[test]
 fn version_and_help_print_and_exit() {
     for flag in ["--version", "-V", "-v", "-version", "version"] {
-        let out = Command::new(env!("CARGO_BIN_EXE_rewind"))
+        let out = Command::new(env!("CARGO_BIN_EXE_difftrail"))
             .arg(flag)
             .output()
             .unwrap();
@@ -31,17 +31,17 @@ fn version_and_help_print_and_exit() {
         let stdout = String::from_utf8_lossy(&out.stdout);
         assert_eq!(
             stdout.trim(),
-            format!("rewind {}", env!("CARGO_PKG_VERSION"))
+            format!("difftrail {}", env!("CARGO_PKG_VERSION"))
         );
     }
     for flag in ["--help", "-h"] {
-        let out = Command::new(env!("CARGO_BIN_EXE_rewind"))
+        let out = Command::new(env!("CARGO_BIN_EXE_difftrail"))
             .arg(flag)
             .output()
             .unwrap();
         assert!(out.status.success(), "{flag}");
         let stdout = String::from_utf8_lossy(&out.stdout);
-        assert!(stdout.contains("Usage: rewind"), "{stdout}");
+        assert!(stdout.contains("Usage: difftrail"), "{stdout}");
         assert!(stdout.contains("--baseline"), "{stdout}");
     }
 }
@@ -59,7 +59,7 @@ fn bad_arguments_get_plain_error_messages() {
     ] {
         let (ok, stderr) = run(args);
         assert!(!ok, "{args:?} should fail");
-        assert!(stderr.starts_with("rewind: "), "{args:?}: {stderr}");
+        assert!(stderr.starts_with("difftrail: "), "{args:?}: {stderr}");
         assert!(stderr.contains(expect), "{args:?}: {stderr}");
         // No Rust debug output like `Os { code: 2, ... }`.
         assert!(!stderr.contains("Os {"), "{args:?}: {stderr}");
@@ -94,7 +94,7 @@ fn baseline_flag_is_validated() {
     }
 }
 
-#[cfg(unix)] // stops rewind with `kill -INT` (see the top of the file)
+#[cfg(unix)] // stops difftrail with `kill -INT` (see the top of the file)
 fn git_ok() -> bool {
     Command::new("git")
         .arg("--version")
@@ -103,17 +103,17 @@ fn git_ok() -> bool {
 }
 
 #[test]
-#[cfg(unix)] // stops rewind with `kill -INT` (see the top of the file)
+#[cfg(unix)] // stops difftrail with `kill -INT` (see the top of the file)
 fn explicit_git_baseline_outside_a_repo_is_a_clear_error() {
     if !git_ok() {
         eprintln!("skipped: git is not on PATH");
         return;
     }
-    let dir = std::env::temp_dir().join(format!("rewind-cli-norepo-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("difftrail-cli-norepo-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let dir = dunce::canonicalize(&dir).unwrap();
-    let out = Command::new(env!("CARGO_BIN_EXE_rewind"))
+    let out = Command::new(env!("CARGO_BIN_EXE_difftrail"))
         .args(["--baseline", "git"])
         .arg(&dir)
         // Stop git looking above the temp folder, wherever it lives.
@@ -132,7 +132,7 @@ fn explicit_git_baseline_outside_a_repo_is_a_clear_error() {
 
     // `auto` and `start` are fine in the same folder.
     for mode in ["auto", "start"] {
-        let child = Command::new(env!("CARGO_BIN_EXE_rewind"))
+        let child = Command::new(env!("CARGO_BIN_EXE_difftrail"))
             .args(["--log", "--new", "--baseline", mode])
             .arg(&dir)
             .env("GIT_CEILING_DIRECTORIES", dir.parent().unwrap())
@@ -154,13 +154,13 @@ fn explicit_git_baseline_outside_a_repo_is_a_clear_error() {
 }
 
 #[test]
-#[cfg(unix)] // stops rewind with `kill -INT` (see the top of the file)
+#[cfg(unix)] // stops difftrail with `kill -INT` (see the top of the file)
 fn log_mode_reports_the_head_baseline_in_a_repo() {
     if !git_ok() {
         eprintln!("skipped: git is not on PATH");
         return;
     }
-    let dir = std::env::temp_dir().join(format!("rewind-cli-repo-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("difftrail-cli-repo-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let dir = dunce::canonicalize(&dir).unwrap();
@@ -196,7 +196,7 @@ fn log_mode_reports_the_head_baseline_in_a_repo() {
         ("git", "(baseline HEAD "),
         ("start", "(baseline start)"),
     ] {
-        let child = Command::new(env!("CARGO_BIN_EXE_rewind"))
+        let child = Command::new(env!("CARGO_BIN_EXE_difftrail"))
             .args(["--log", "--new", "--baseline", mode])
             .arg(&dir)
             .stdin(Stdio::null())
@@ -218,11 +218,11 @@ fn log_mode_reports_the_head_baseline_in_a_repo() {
 
 // ---- saving and resuming ----
 
-// Run `rewind --log` on `dir` with extra flags. `during` runs while it is
+// Run `difftrail --log` on `dir` with extra flags. `during` runs while it is
 // up (after the first scan). Returns everything it printed.
-#[cfg(unix)] // stops rewind with `kill -INT` (see the top of the file)
+#[cfg(unix)] // stops difftrail with `kill -INT` (see the top of the file)
 fn log_run(dir: &std::path::Path, flags: &[&str], during: impl FnOnce()) -> String {
-    let child = Command::new(env!("CARGO_BIN_EXE_rewind"))
+    let child = Command::new(env!("CARGO_BIN_EXE_difftrail"))
         .arg("--log")
         .args(flags)
         .arg(dir)
@@ -242,16 +242,16 @@ fn log_run(dir: &std::path::Path, flags: &[&str], during: impl FnOnce()) -> Stri
     String::from_utf8_lossy(&out.stdout).to_string()
 }
 
-#[cfg(unix)] // stops rewind with `kill -INT` (see the top of the file)
+#[cfg(unix)] // stops difftrail with `kill -INT` (see the top of the file)
 fn temp_dir(name: &str) -> std::path::PathBuf {
-    let dir = std::env::temp_dir().join(format!("rewind-cli-{name}-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("difftrail-cli-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     dunce::canonicalize(&dir).unwrap()
 }
 
 #[test]
-#[cfg(unix)] // stops rewind with `kill -INT` (see the top of the file)
+#[cfg(unix)] // stops difftrail with `kill -INT` (see the top of the file)
 fn history_survives_a_restart_and_offline_edits_are_found() {
     let dir = temp_dir("resume");
     std::fs::write(dir.join("a.txt"), "one\n").unwrap();
@@ -264,9 +264,9 @@ fn history_survives_a_restart_and_offline_edits_are_found() {
         first.contains("Recorded 1 snapshot across 1 file"),
         "{first}"
     );
-    assert!(dir.join(".rewind/objects").is_dir());
+    assert!(dir.join(".difftrail/objects").is_dir());
 
-    // Edits while Rewind is closed.
+    // Edits while difftrail is closed.
     std::fs::write(dir.join("a.txt"), "three\n").unwrap();
     std::fs::write(dir.join("b.txt"), "new\n").unwrap();
     let second = log_run(&dir, &[], || {});
@@ -298,7 +298,7 @@ fn history_survives_a_restart_and_offline_edits_are_found() {
     assert!(fresh.contains("Baseline: 2 files"), "{fresh}");
     assert!(fresh.contains("Recorded 0 snapshots"), "{fresh}");
     assert_eq!(
-        std::fs::read_dir(dir.join(".rewind/sessions"))
+        std::fs::read_dir(dir.join(".difftrail/sessions"))
             .unwrap()
             .count(),
         2
@@ -307,7 +307,7 @@ fn history_survives_a_restart_and_offline_edits_are_found() {
 }
 
 #[test]
-#[cfg(unix)] // stops rewind with `kill -INT` (see the top of the file)
+#[cfg(unix)] // stops difftrail with `kill -INT` (see the top of the file)
 fn no_save_writes_nothing_and_resumes_nothing() {
     let dir = temp_dir("nosave");
     std::fs::write(dir.join("a.txt"), "one\n").unwrap();
@@ -316,8 +316,8 @@ fn no_save_writes_nothing_and_resumes_nothing() {
     });
     assert!(out.contains("Recorded 1 snapshot across 1 file"), "{out}");
     assert!(
-        !dir.join(".rewind").exists(),
-        "--no-save must not create .rewind/"
+        !dir.join(".difftrail").exists(),
+        "--no-save must not create .difftrail/"
     );
     let names: Vec<_> = std::fs::read_dir(&dir)
         .unwrap()
@@ -327,13 +327,13 @@ fn no_save_writes_nothing_and_resumes_nothing() {
 
     // Even when a saved session exists, --no-save starts empty and leaves it alone.
     log_run(&dir, &[], || {});
-    let sessions = std::fs::read_dir(dir.join(".rewind/sessions"))
+    let sessions = std::fs::read_dir(dir.join(".difftrail/sessions"))
         .unwrap()
         .count();
     let out = log_run(&dir, &["--no-save"], || {});
     assert!(out.contains("Baseline: 1 file"), "{out}");
     assert_eq!(
-        std::fs::read_dir(dir.join(".rewind/sessions"))
+        std::fs::read_dir(dir.join(".difftrail/sessions"))
             .unwrap()
             .count(),
         sessions
@@ -342,7 +342,7 @@ fn no_save_writes_nothing_and_resumes_nothing() {
 }
 
 #[test]
-#[cfg(unix)] // stops rewind with `kill -INT` (see the top of the file)
+#[cfg(unix)] // stops difftrail with `kill -INT` (see the top of the file)
 fn history_flags_are_validated_and_the_cap_prunes_old_sessions() {
     for (args, expect) in [
         (&["--max-history-mb"][..], "needs a number"),
@@ -358,7 +358,7 @@ fn history_flags_are_validated_and_the_cap_prunes_old_sessions() {
     log_run(&dir, &["--new"], || {});
     log_run(&dir, &["--new"], || {});
     assert_eq!(
-        std::fs::read_dir(dir.join(".rewind/sessions"))
+        std::fs::read_dir(dir.join(".difftrail/sessions"))
             .unwrap()
             .count(),
         2
@@ -367,7 +367,7 @@ fn history_flags_are_validated_and_the_cap_prunes_old_sessions() {
     let out = log_run(&dir, &["--new", "--max-history-mb", "0"], || {});
     assert!(out.contains("removed 2 old sessions"), "{out}");
     assert_eq!(
-        std::fs::read_dir(dir.join(".rewind/sessions"))
+        std::fs::read_dir(dir.join(".difftrail/sessions"))
             .unwrap()
             .count(),
         1
@@ -376,8 +376,8 @@ fn history_flags_are_validated_and_the_cap_prunes_old_sessions() {
 }
 
 #[test]
-#[cfg(unix)] // stops rewind with `kill -INT` (see the top of the file)
-fn a_git_repo_gets_rewind_added_to_its_exclude_file_once() {
+#[cfg(unix)] // stops difftrail with `kill -INT` (see the top of the file)
+fn a_git_repo_gets_difftrail_added_to_its_exclude_file_once() {
     if !git_ok() {
         eprintln!("skipped: git is not on PATH");
         return;
@@ -395,16 +395,16 @@ fn a_git_repo_gets_rewind_added_to_its_exclude_file_once() {
     std::fs::write(dir.join("a.txt"), "one\n").unwrap();
     let first = log_run(&dir, &["--baseline", "start"], || {});
     assert!(
-        first.contains("added .rewind/ to .git/info/exclude"),
+        first.contains("added .difftrail/ to .git/info/exclude"),
         "{first}"
     );
     let second = log_run(&dir, &["--baseline", "start"], || {});
     assert!(
-        !second.contains("added .rewind/"),
+        !second.contains("added .difftrail/"),
         "told only once: {second}"
     );
     let exclude = std::fs::read_to_string(dir.join(".git/info/exclude")).unwrap();
-    assert_eq!(exclude.matches("/.rewind/").count(), 1, "{exclude}");
+    assert_eq!(exclude.matches("/.difftrail/").count(), 1, "{exclude}");
     assert!(!dir.join(".gitignore").exists());
     let _ = std::fs::remove_dir_all(&dir);
 }

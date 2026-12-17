@@ -495,7 +495,7 @@ pub mod tests {
     // A throw-away folder; removed at the end by the caller.
     pub fn temp(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
-            "rewind-git-{name}-{}-{:?}",
+            "difftrail-git-{name}-{}-{:?}",
             std::process::id(),
             std::thread::current().id()
         ));
@@ -610,7 +610,7 @@ pub mod tests {
 
     #[test]
     fn git_not_installed() {
-        let g = Git::with_program("rewind-no-such-program-xyz");
+        let g = Git::with_program("difftrail-no-such-program-xyz");
         let dir = temp("nogit");
         assert!(matches!(g.discover(&dir), Err(GitError::NotInstalled)));
         let _ = fs::remove_dir_all(&dir);
@@ -777,7 +777,7 @@ pub mod tests {
 
     #[test]
     fn resolve_without_git_installed() {
-        let g = Git::with_program("rewind-no-such-program-xyz");
+        let g = Git::with_program("difftrail-no-such-program-xyz");
         let dir = temp("res-nogit");
         // auto: start, with a note about git.
         let b = resolve(&g, BaselineMode::Auto, &dir).unwrap();
@@ -821,7 +821,7 @@ pub mod tests {
         assert!(GitError::Failed("boom".into()).to_string().contains("boom"));
     }
 
-    // ---- keeping .rewind/ out of git ----
+    // ---- keeping .difftrail/ out of git ----
 
     fn exclude_file(repo: &Path) -> String {
         fs::read_to_string(repo.join(".git/info/exclude")).unwrap_or_default()
@@ -833,17 +833,17 @@ pub mod tests {
         let repo = repo_with_files("exclude-once", &[("a.txt", "x\n")]);
         fs::write(repo.join(".gitignore"), "target/\n").unwrap();
         let git = Git::system();
-        assert!(git.exclude_locally(&repo, ".rewind").unwrap());
-        assert!(!git.exclude_locally(&repo, ".rewind").unwrap()); // already there
-        assert_eq!(exclude_file(&repo).matches("/.rewind/").count(), 1);
+        assert!(git.exclude_locally(&repo, ".difftrail").unwrap());
+        assert!(!git.exclude_locally(&repo, ".difftrail").unwrap()); // already there
+        assert_eq!(exclude_file(&repo).matches("/.difftrail/").count(), 1);
         assert_eq!(
             fs::read_to_string(repo.join(".gitignore")).unwrap(),
             "target/\n"
         );
 
         // The point of it all: git no longer sees the folder.
-        fs::create_dir_all(repo.join(".rewind/sessions")).unwrap();
-        fs::write(repo.join(".rewind/sessions/x.json"), "{}").unwrap();
+        fs::create_dir_all(repo.join(".difftrail/sessions")).unwrap();
+        fs::write(repo.join(".difftrail/sessions/x.json"), "{}").unwrap();
         let out = Command::new("git")
             .arg("-C")
             .arg(&repo)
@@ -851,7 +851,7 @@ pub mod tests {
             .output()
             .unwrap();
         let status = String::from_utf8_lossy(&out.stdout);
-        assert!(!status.contains(".rewind"), "{status}");
+        assert!(!status.contains(".difftrail"), "{status}");
     }
 
     #[test]
@@ -860,8 +860,8 @@ pub mod tests {
         let repo = repo_with_files("exclude-keep", &[("a.txt", "x\n")]);
         fs::create_dir_all(repo.join(".git/info")).unwrap();
         fs::write(repo.join(".git/info/exclude"), "# mine\nscratch.txt").unwrap();
-        assert!(Git::system().exclude_locally(&repo, ".rewind").unwrap());
-        assert_eq!(exclude_file(&repo), "# mine\nscratch.txt\n/.rewind/\n");
+        assert!(Git::system().exclude_locally(&repo, ".difftrail").unwrap());
+        assert_eq!(exclude_file(&repo), "# mine\nscratch.txt\n/.difftrail/\n");
     }
 
     #[test]
@@ -869,16 +869,16 @@ pub mod tests {
         need_git!();
         let repo = repo_with_files("exclude-sub", &[("web/app/a.txt", "x\n")]);
         let sub = repo.join("web/app");
-        assert!(Git::system().exclude_locally(&sub, ".rewind").unwrap());
+        assert!(Git::system().exclude_locally(&sub, ".difftrail").unwrap());
         assert_eq!(
             exclude_file(&repo).trim_end().lines().last(),
-            Some("/web/app/.rewind/")
+            Some("/web/app/.difftrail/")
         );
-        // Only that folder is hidden, not a .rewind elsewhere in the repo.
-        fs::create_dir_all(repo.join(".rewind")).unwrap();
-        fs::write(repo.join(".rewind/x"), "1").unwrap();
-        fs::create_dir_all(sub.join(".rewind")).unwrap();
-        fs::write(sub.join(".rewind/x"), "1").unwrap();
+        // Only that folder is hidden, not a .difftrail elsewhere in the repo.
+        fs::create_dir_all(repo.join(".difftrail")).unwrap();
+        fs::write(repo.join(".difftrail/x"), "1").unwrap();
+        fs::create_dir_all(sub.join(".difftrail")).unwrap();
+        fs::write(sub.join(".difftrail/x"), "1").unwrap();
         let out = Command::new("git")
             .arg("-C")
             .arg(&repo)
@@ -886,8 +886,8 @@ pub mod tests {
             .output()
             .unwrap();
         let status = String::from_utf8_lossy(&out.stdout);
-        assert!(status.contains("?? .rewind/x"), "{status}");
-        assert!(!status.contains("web/app/.rewind"), "{status}");
+        assert!(status.contains("?? .difftrail/x"), "{status}");
+        assert!(!status.contains("web/app/.difftrail"), "{status}");
     }
 
     #[test]
@@ -898,9 +898,9 @@ pub mod tests {
             "GIT_CEILING_DIRECTORIES",
             plain.parent().unwrap().to_str().unwrap(),
         );
-        assert!(!git.exclude_locally(&plain, ".rewind").unwrap());
+        assert!(!git.exclude_locally(&plain, ".difftrail").unwrap());
         assert!(!plain.join(".git").exists());
-        let missing = Git::with_program("rewind-no-such-git");
-        assert!(!missing.exclude_locally(&plain, ".rewind").unwrap());
+        let missing = Git::with_program("difftrail-no-such-git");
+        assert!(!missing.exclude_locally(&plain, ".difftrail").unwrap());
     }
 }

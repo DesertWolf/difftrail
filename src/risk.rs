@@ -3,7 +3,7 @@
 // An AI partner can quietly do things you'd want to know about: delete a
 // failing test instead of fixing the code, touch your `.env`, change CI, add
 // a dependency, or throw away a big piece of a file. None of these are wrong
-// by themselves, so Rewind doesn't block anything. It just puts a red `!`
+// by themselves, so difftrail doesn't block anything. It just puts a red `!`
 // next to the file and says why at the top of the diff.
 //
 // Everything here is a pure function of a path and a diff: no state, nothing
@@ -593,7 +593,7 @@ mod tests {
     }
 
     #[test]
-    fn rewinds_own_source_is_not_flagged_as_secrets() {
+    fn difftrails_own_source_is_not_flagged_as_secrets() {
         // `include_str!` pastes a file's text in when the test is built.
         let files = [
             ("src/app.rs", include_str!("app.rs")),

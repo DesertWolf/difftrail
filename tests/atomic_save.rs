@@ -1,12 +1,12 @@
 // End-to-end test of "atomic saves": editors and AI tools write a temp file
-// and then rename it over the real one. Rewind must record only the real file,
+// and then rename it over the real one. difftrail must record only the real file,
 // never the temp names, and must not crash on files that vanish instantly.
 //
-// This runs the real `rewind --log` binary on a temp folder and reads what it
+// This runs the real `difftrail --log` binary on a temp folder and reads what it
 // prints, so it exercises the worker thread, the debounce and the ignore rules
 // exactly as a user would.
 
-// These tests stop `rewind` with Ctrl+C, sent as the Unix signal SIGINT by
+// These tests stop `difftrail` with Ctrl+C, sent as the Unix signal SIGINT by
 // the `kill` command. Windows has no `kill` (and no simple way to send Ctrl+C
 // to another program), so they run on macOS and Linux only.
 #![cfg(unix)]
@@ -18,18 +18,18 @@ use std::thread::sleep;
 use std::time::Duration;
 
 fn temp_project(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("rewind-{name}-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("difftrail-{name}-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
     dunce::canonicalize(&dir).unwrap()
 }
 
-// Start `rewind --log --no-diff <dir>`, run `act`, stop it with Ctrl+C
+// Start `difftrail --log --no-diff <dir>`, run `act`, stop it with Ctrl+C
 // (SIGINT) and return (stdout, stderr, exit success).
-fn run_rewind(dir: &PathBuf, act: impl FnOnce()) -> (String, String, bool) {
+fn run_difftrail(dir: &PathBuf, act: impl FnOnce()) -> (String, String, bool) {
     let out = dir.with_extension("out");
     let err = dir.with_extension("err");
-    let child = Command::new(env!("CARGO_BIN_EXE_rewind"))
+    let child = Command::new(env!("CARGO_BIN_EXE_difftrail"))
         .args(["--log", "--no-diff"])
         .arg(dir)
         .stdout(fs::File::create(&out).unwrap())
@@ -66,7 +66,7 @@ fn atomic_saves_record_only_the_real_file() {
     let dir = temp_project("atomic");
     fs::write(dir.join("foo.txt"), "version 0\n").unwrap();
 
-    let (stdout, stderr, ok) = run_rewind(&dir, || {
+    let (stdout, stderr, ok) = run_difftrail(&dir, || {
         // 20 quick atomic saves: write a temp file, rename it over foo.txt.
         for round in 1..=20 {
             let tmp = dir.join("foo.txt.tmp");
@@ -95,7 +95,7 @@ fn atomic_saves_record_only_the_real_file() {
 
     assert!(
         ok,
-        "rewind should exit cleanly\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        "difftrail should exit cleanly\nstdout:\n{stdout}\nstderr:\n{stderr}"
     );
     assert!(!stderr.contains("panicked"), "panic!\n{stderr}");
     assert!(!stderr.contains("watch error"), "{stderr}");
@@ -116,22 +116,22 @@ fn atomic_saves_record_only_the_real_file() {
 }
 
 #[test]
-fn gitignore_and_rewindignore_are_respected_end_to_end() {
+fn gitignore_and_difftrailignore_are_respected_end_to_end() {
     let dir = temp_project("ignore");
     fs::write(dir.join(".gitignore"), "*.log\nbuild/\n").unwrap();
-    fs::write(dir.join(".rewindignore"), "private.txt\n").unwrap();
+    fs::write(dir.join(".difftrailignore"), "private.txt\n").unwrap();
     fs::create_dir_all(dir.join("build")).unwrap();
     fs::write(dir.join("old.log"), "x\n").unwrap();
 
-    let (stdout, stderr, ok) = run_rewind(&dir, || {
+    let (stdout, stderr, ok) = run_difftrail(&dir, || {
         fs::write(dir.join("old.log"), "changed\n").unwrap(); // ignored
         fs::write(dir.join("build/out.txt"), "x\n").unwrap(); // ignored folder
-        fs::write(dir.join("private.txt"), "x\n").unwrap(); // .rewindignore
+        fs::write(dir.join("private.txt"), "x\n").unwrap(); // .difftrailignore
         fs::write(dir.join("visible.txt"), "x\n").unwrap();
     });
     assert!(ok, "{stdout}\n{stderr}");
     assert_eq!(snapshot_paths(&stdout), ["visible.txt"], "{stdout}");
-    // The baseline counts only .gitignore, .rewindignore (the two ignore files
+    // The baseline counts only .gitignore, .difftrailignore (the two ignore files
     // themselves) - not old.log.
     assert!(stdout.contains("Baseline: 2 files"), "{stdout}");
     let _ = fs::remove_dir_all(&dir);

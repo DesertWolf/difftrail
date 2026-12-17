@@ -18,7 +18,7 @@ static FILE: OnceLock<Mutex<File>> = OnceLock::new();
 pub fn init(path: &Path) -> std::io::Result<()> {
     let file = OpenOptions::new().create(true).append(true).open(path)?;
     let _ = FILE.set(Mutex::new(file));
-    write("--- rewind started");
+    write("--- difftrail started");
     Ok(())
 }
 

@@ -1,8 +1,8 @@
 // Saving history to disk, so it survives a restart.
 //
-// Everything lives in a `.rewind/` folder inside the watched folder:
+// Everything lives in a `.difftrail/` folder inside the watched folder:
 //
-//   .rewind/
+//   .difftrail/
 //     objects/ab/cdef...          one file per distinct file CONTENT
 //     sessions/20260102-101500/
 //       meta.json                 root, baseline, turn gap, version numbers
@@ -52,12 +52,42 @@ use crate::review::{MarkEvent, Reviews};
 use crate::snapshot::{BaselineSource, ChangeKind, History, Snapshot};
 use crate::watcher::WatchMsg;
 
-pub const DIR_NAME: &str = ".rewind";
+pub const DIR_NAME: &str = ".difftrail";
+
+// Where history was saved before the app was renamed from Rewind.
+const OLD_DIR_NAME: &str = ".rewind";
+const OLD_IGNORE_FILE: &str = ".rewindignore";
+
+// Bring a project over from the old name: if it has a `.rewind/` folder and
+// no `.difftrail/` yet, rename the folder so its sessions open as before.
+// A `.rewindignore` is the user's own file, so we only point it out.
+fn migrate_old_name(root: &Path, notes: &mut Vec<String>) {
+    let old = root.join(OLD_DIR_NAME);
+    let new = root.join(DIR_NAME);
+    if old.is_dir() && !new.exists() {
+        match fs::rename(&old, &new) {
+            Ok(()) => notes.push(format!(
+                "moved {OLD_DIR_NAME}/ to {DIR_NAME}/ (Rewind is now difftrail)"
+            )),
+            Err(e) => notes.push(format!(
+                "could not move {OLD_DIR_NAME}/ to {DIR_NAME}/: {e}"
+            )),
+        }
+    }
+    if root.join(OLD_IGNORE_FILE).is_file()
+        && !root.join(crate::rules::PROJECT_IGNORE_FILE).exists()
+    {
+        notes.push(format!(
+            "found {OLD_IGNORE_FILE}: rename it to {} so it is used",
+            crate::rules::PROJECT_IGNORE_FILE
+        ));
+    }
+}
 
 // The version of the FILE FORMAT (not of the program). Whenever a later
-// Rewind changes what the files look like in a way old code can't read, this
+// difftrail changes what the files look like in a way old code can't read, this
 // number goes up. It is written into every meta.json. When loading we compare:
-// a session with a bigger number was made by a newer Rewind, so we don't
+// a session with a bigger number was made by a newer difftrail, so we don't
 // guess at its contents, we leave it alone and start a new session.
 pub const FORMAT_VERSION: u32 = 1;
 
@@ -67,7 +97,10 @@ pub const FORMAT_VERSION: u32 = 1;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Meta {
     pub format_version: u32,
-    pub rewind_version: String,
+    // Which version of the app saved it. Sessions saved before the rename
+    // (when the app was called Rewind) call this `rewind_version`.
+    #[serde(alias = "rewind_version")]
+    pub app_version: String,
     pub root: PathBuf,
     pub created: String, // RFC 3339 time, e.g. 2026-01-02T10:15:00+01:00
     pub turn_gap_secs: f64,
@@ -81,7 +114,7 @@ impl Meta {
     pub fn new(root: &Path, turn_gap: Duration) -> Meta {
         Meta {
             format_version: FORMAT_VERSION,
-            rewind_version: env!("CARGO_PKG_VERSION").to_string(),
+            app_version: env!("CARGO_PKG_VERSION").to_string(),
             root: root.to_path_buf(),
             created: Local::now().to_rfc3339(),
             turn_gap_secs: turn_gap.as_secs_f64(),
@@ -156,7 +189,7 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     fs::rename(&tmp, path)
 }
 
-// The `.rewind/` folder of one watched folder.
+// The `.difftrail/` folder of one watched folder.
 #[derive(Debug, Clone)]
 pub struct Store {
     dir: PathBuf,
@@ -236,7 +269,7 @@ impl Store {
         names
     }
 
-    // Total size of everything under .rewind/, in bytes.
+    // Total size of everything under .difftrail/, in bytes.
     pub fn size(&self) -> u64 {
         dir_size(&self.dir)
     }
@@ -244,7 +277,7 @@ impl Store {
     // ---- loading ----
 
     // The newest session that can be resumed, plus a note for each newer one
-    // that had to be skipped (damaged, or from a newer Rewind).
+    // that had to be skipped (damaged, or from a newer difftrail).
     pub fn load_latest(&self) -> (Option<Loaded>, Vec<String>) {
         let mut notes = Vec::new();
         for name in self.session_names().into_iter().rev() {
@@ -431,7 +464,7 @@ impl Store {
 
     // ---- making room ----
 
-    // If .rewind/ is bigger than `max_bytes`, delete the oldest sessions
+    // If .difftrail/ is bigger than `max_bytes`, delete the oldest sessions
     // (never `keep`), then every object no remaining session refers to.
     pub fn prune(&self, max_bytes: u64, keep: &str) -> PruneReport {
         let mut report = PruneReport::default();
@@ -537,7 +570,7 @@ impl std::fmt::Display for LoadError {
         match self {
             LoadError::Newer(v) => write!(
                 f,
-                "saved by a newer Rewind (format {v}, this one reads up to {FORMAT_VERSION})"
+                "saved by a newer difftrail (format {v}, this one reads up to {FORMAT_VERSION})"
             ),
             LoadError::Incomplete => write!(f, "never finished starting"),
             LoadError::Damaged(text) => write!(f, "damaged ({text})"),
@@ -607,7 +640,7 @@ fn head_moved(source: &BaselineSource, baseline: &Baseline) -> Option<String> {
 
 // Set up saving: resume the newest session (unless `--new`), or start a
 // fresh one. `--no-save` skips all of it and touches nothing on disk.
-// Problems never stop Rewind from running: they become notes.
+// Problems never stop difftrail from running: they become notes.
 pub fn open(root: &Path, git: &Git, opts: &Options, baseline: &Baseline) -> Opened {
     let default_gap = opts.turn_gap.unwrap_or(crate::turns::DEFAULT_GAP);
     let mut notes = Vec::new();
@@ -621,11 +654,15 @@ pub fn open(root: &Path, git: &Git, opts: &Options, baseline: &Baseline) -> Open
         };
     }
 
-    // Keep .rewind/ out of the user's git status (see Git::exclude_locally).
+    migrate_old_name(root, &mut notes);
+
+    // Keep .difftrail/ out of the user's git status (see Git::exclude_locally).
     match git.exclude_locally(root, DIR_NAME) {
-        Ok(true) => notes.push("added .rewind/ to .git/info/exclude".to_string()),
+        Ok(true) => notes.push("added .difftrail/ to .git/info/exclude".to_string()),
         Ok(false) => {}
-        Err(e) => notes.push(format!("could not add .rewind/ to .git/info/exclude: {e}")),
+        Err(e) => notes.push(format!(
+            "could not add .difftrail/ to .git/info/exclude: {e}"
+        )),
     }
 
     let store = Store::new(root);
@@ -695,7 +732,7 @@ enum SaveMsg {
     Mark(MarkEvent),
 }
 
-// Numbers for the help popup: how big .rewind/ is.
+// Numbers for the help popup: how big .difftrail/ is.
 #[derive(Debug, Clone)]
 pub struct SavedInfo {
     pub cap_bytes: u64,
@@ -791,7 +828,7 @@ impl Saver {
             reported: false,
         };
         let handle = thread::Builder::new()
-            .name("rewind-saver".to_string())
+            .name("difftrail-saver".to_string())
             .spawn(move || {
                 // The loop ends when every Sender is dropped and the queue is empty.
                 for msg in rx {
@@ -1140,7 +1177,7 @@ mod tests {
         assert!(!loaded.snapshots[0].offline && loaded.snapshots[3].offline);
         // No baseline.jsonl: it would have been a copy of start.jsonl.
         let session = Store::new(&root).session_names().pop().unwrap();
-        let dir = root.join(".rewind/sessions").join(session);
+        let dir = root.join(".difftrail/sessions").join(session);
         assert!(dir.join("start.jsonl").exists());
         assert!(!dir.join("baseline.jsonl").exists());
     }
@@ -1160,7 +1197,7 @@ mod tests {
         assert_eq!(loaded.launch_changes(), [p("a.txt")]);
         assert_eq!(session.meta.head.as_deref(), Some("a1b2c3d"));
         // The baseline differs from start here, so it has its own file.
-        let dir = root.join(".rewind/sessions").join(&session.name);
+        let dir = root.join(".difftrail/sessions").join(&session.name);
         assert!(dir.join("baseline.jsonl").exists());
     }
 
@@ -1190,7 +1227,7 @@ mod tests {
 
         let name = Store::new(&root).session_names().pop().unwrap();
         let file = root
-            .join(".rewind/sessions")
+            .join(".difftrail/sessions")
             .join(&name)
             .join("snapshots.jsonl");
         let text = fs::read_to_string(&file).unwrap();
@@ -1204,7 +1241,7 @@ mod tests {
         assert_eq!(loaded.snapshots[0].restored_from, None);
         assert_eq!(loaded.snapshots[1].restored_from, Some(1));
 
-        // A line saved by an older Rewind, with no restored_from key at all,
+        // A line saved by an older difftrail, with no restored_from key at all,
         // still loads as None (not an error).
         let raw = r#"{"id":1,"time":"2026-01-01T00:00:00+00:00","path":"old.txt","kind":"created","hash":null}"#;
         let rec: SnapshotRecord = serde_json::from_str(raw).unwrap();
@@ -1216,7 +1253,7 @@ mod tests {
         let root = temp("store-readable");
         save_sample(&root, BaselineSource::Start);
         let name = Store::new(&root).session_names().pop().unwrap();
-        let dir = root.join(".rewind/sessions").join(name);
+        let dir = root.join(".difftrail/sessions").join(name);
         let meta = fs::read_to_string(dir.join("meta.json")).unwrap();
         assert!(meta.contains("\"format_version\": 1"), "{meta}");
         assert!(meta.contains("\"baseline\": \"start\""), "{meta}");
@@ -1250,7 +1287,7 @@ mod tests {
 
     fn count_objects(root: &Path) -> usize {
         let mut n = 0;
-        for prefix in fs::read_dir(root.join(".rewind/objects")).unwrap() {
+        for prefix in fs::read_dir(root.join(".difftrail/objects")).unwrap() {
             n += fs::read_dir(prefix.unwrap().path()).unwrap().count();
         }
         n
@@ -1263,7 +1300,7 @@ mod tests {
         let store = Store::new(&root);
         let name = store.session_names().pop().unwrap();
         let file = root
-            .join(".rewind/sessions")
+            .join(".difftrail/sessions")
             .join(&name)
             .join("snapshots.jsonl");
         // A crash in the middle of writing the 5th line.
@@ -1302,7 +1339,7 @@ mod tests {
         let store = Store::new(&root);
         let name = store.session_names().pop().unwrap();
         let file = root
-            .join(".rewind/sessions")
+            .join(".difftrail/sessions")
             .join(name)
             .join("snapshots.jsonl");
         let mut text = fs::read_to_string(&file).unwrap();
@@ -1320,13 +1357,16 @@ mod tests {
         save_sample(&root, BaselineSource::Start);
         let store = Store::new(&root);
         let name = store.session_names().pop().unwrap();
-        let meta = root.join(".rewind/sessions").join(&name).join("meta.json");
+        let meta = root
+            .join(".difftrail/sessions")
+            .join(&name)
+            .join("meta.json");
         // A "future" file: higher version and a shape we don't know.
         fs::write(&meta, r#"{"format_version": 99, "something_new": [1,2]}"#).unwrap();
         let (loaded, notes) = store.load_latest();
         assert!(loaded.is_none());
         assert_eq!(notes.len(), 1);
-        assert!(notes[0].contains("newer Rewind"), "{notes:?}");
+        assert!(notes[0].contains("newer difftrail"), "{notes:?}");
         assert!(notes[0].contains("99"), "{notes:?}");
         assert!(meta.exists(), "the session must be left alone");
     }
@@ -1504,7 +1544,11 @@ mod tests {
         let opened = open(&root, &Git::system(), &o, &start_baseline());
         assert!(opened.saver.is_none() && opened.history.is_none());
         assert!(opened.notes.is_empty());
-        assert_eq!(fs::read_dir(&root).unwrap().count(), 0, "not even .rewind/");
+        assert_eq!(
+            fs::read_dir(&root).unwrap().count(),
+            0,
+            "not even .difftrail/"
+        );
 
         // Not even when an old session is sitting there.
         save_sample(&root, BaselineSource::Start);
@@ -1572,7 +1616,10 @@ mod tests {
         let root = temp("marks-damaged");
         save_sample(&root, BaselineSource::Start);
         let name = Store::new(&root).session_names().pop().unwrap();
-        let file = root.join(".rewind/sessions").join(name).join("marks.jsonl");
+        let file = root
+            .join(".difftrail/sessions")
+            .join(name)
+            .join("marks.jsonl");
         let good = MarkEvent::now(Mark::of(&p("a.txt"), Some("three\n")), true);
         let text = format!("{}\n{{\"pa", serde_json::to_string(&good).unwrap());
         fs::write(&file, text).unwrap();
@@ -1676,13 +1723,13 @@ mod tests {
         let repo = crate::git::tests::repo_with_files("open-exclude", &[("a.txt", "one\n")]);
         let first = open_and_close(&repo, &opts(BaselineMode::Auto), &start_baseline());
         assert!(
-            first.notes.iter().any(|n| n.contains("added .rewind/")),
+            first.notes.iter().any(|n| n.contains("added .difftrail/")),
             "{:?}",
             first.notes
         );
         let second = open_and_close(&repo, &opts(BaselineMode::Auto), &start_baseline());
         assert!(
-            !second.notes.iter().any(|n| n.contains("added .rewind/")),
+            !second.notes.iter().any(|n| n.contains("added .difftrail/")),
             "{:?}",
             second.notes
         );
@@ -1706,6 +1753,48 @@ mod tests {
             opened.notes
         );
         // The newest was resumed, so it is the one that was kept.
+        assert_eq!(opened.history.unwrap().snapshots.len(), 4);
+        assert_eq!(Store::new(&root).session_names().len(), 1);
+    }
+
+    #[test]
+    fn a_project_saved_under_the_old_name_rewind_is_brought_over() {
+        let root = temp("open-old-name");
+        save_sample(&root, BaselineSource::Start);
+        // Make it look like Rewind saved it: old folder name, old meta key.
+        fs::rename(root.join(DIR_NAME), root.join(".rewind")).unwrap();
+        let sessions = root.join(".rewind/sessions");
+        let name = fs::read_dir(&sessions)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .file_name();
+        let meta = sessions.join(&name).join("meta.json");
+        let text = fs::read_to_string(&meta).unwrap();
+        assert!(text.contains("app_version"), "{text}");
+        fs::write(&meta, text.replace("app_version", "rewind_version")).unwrap();
+        fs::write(root.join(".rewindignore"), "x\n").unwrap();
+
+        let opened = open_and_close(&root, &opts(BaselineMode::Auto), &start_baseline());
+        assert!(
+            opened
+                .notes
+                .iter()
+                .any(|n| n.contains("moved .rewind/ to .difftrail/")),
+            "{:?}",
+            opened.notes
+        );
+        assert!(
+            opened
+                .notes
+                .iter()
+                .any(|n| n.contains("rename it to .difftrailignore")),
+            "{:?}",
+            opened.notes
+        );
+        assert!(!root.join(".rewind").exists());
+        // The old session was resumed, not replaced by a new one.
         assert_eq!(opened.history.unwrap().snapshots.len(), 4);
         assert_eq!(Store::new(&root).session_names().len(), 1);
     }
