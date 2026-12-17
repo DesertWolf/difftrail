@@ -9,7 +9,7 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use crate::diff::{FileDiff, diff_text};
 use crate::plural;
-use crate::restore::{self, OnDisk};
+use crate::restore::{self, OnDisk, PlannedFile};
 use crate::review::{Mark, MarkEvent, MarkKind, Reviews};
 use crate::risk::{self, Risk};
 use crate::snapshot::{ChangeKind, History, Snapshot};
@@ -76,6 +76,8 @@ pub struct App {
     mark_events: Vec<MarkEvent>,
     // `r` was pressed: waiting for `y` (confirm) or anything else (cancel).
     pub pending_restore: Option<PendingRestore>,
+    // `R` was pressed: the same wait, but for rewinding every file.
+    pub pending_rewind: Option<PendingRewind>,
 }
 
 pub struct Notice {
@@ -98,6 +100,15 @@ pub struct PendingRestore {
     // deleted file", or "overwrite" (the current file couldn't be read to
     // compare, e.g. it's binary).
     pub what: String,
+}
+
+// What `R` is offering to do: the whole plan (see `restore::plan_rewind`),
+// shown in the confirmation popup until the user answers.
+pub struct PendingRewind {
+    // The snapshot id at the playhead: what every file goes back to, and the
+    // `restored_from` of every snapshot the rewind makes.
+    pub playhead_id: usize,
+    pub files: Vec<PlannedFile>,
 }
 
 // "#12", or "the launch version" for the special id 0 (see `PendingRestore`).
@@ -154,6 +165,7 @@ impl App {
             reviews: Reviews::default(),
             mark_events: Vec::new(),
             pending_restore: None,
+            pending_rewind: None,
         }
     }
 
@@ -502,6 +514,15 @@ impl App {
             }
             return;
         }
+        // Same for the rewind-everything confirmation.
+        if let Some(pending) = self.pending_rewind.take() {
+            match key.code {
+                KeyCode::Char('y') => self.apply_rewind(pending),
+                KeyCode::Char('c') if ctrl => self.quit(),
+                _ => {} // cancelled
+            }
+            return;
+        }
         // While the help popup is open, any key just closes it
         // (Ctrl+C still quits).
         if self.show_help {
@@ -542,6 +563,7 @@ impl App {
             KeyCode::Char('!') => self.next_flagged(),
             KeyCode::Char('d') => self.toggle_dismissed(),
             KeyCode::Char('r') => self.start_restore(),
+            KeyCode::Char('R') => self.start_rewind(),
             _ => {}
         }
     }
@@ -748,6 +770,76 @@ impl App {
         self.history
             .record_restore(&pending.path, Some(pending.target), pending.from_id);
         self.go_live();
+    }
+
+    // ---- rewind everything (`R`) ----
+
+    // `R`: plan putting every file back to how it was at the playhead and
+    // open the confirmation popup. Like `start_restore`, it writes nothing.
+    pub fn start_rewind(&mut self) {
+        if self.history.snapshots.is_empty() {
+            self.set_notice("nothing to rewind".to_string(), false);
+            return;
+        }
+        let playhead_id = self.playhead_id();
+        // Read the real files from disk, since they can differ from History.
+        let files = restore::plan_rewind(&self.history, playhead_id, |path| {
+            restore::read(&self.root, path)
+        });
+        if files.is_empty() {
+            self.set_notice(
+                format!("already matches {}", version_label(playhead_id)),
+                false,
+            );
+            return;
+        }
+        self.pending_rewind = Some(PendingRewind { playhead_id, files });
+    }
+
+    // `y` on the rewind popup: write or delete each planned file and record
+    // each as its own "restored from" snapshot. One file failing doesn't stop
+    // the rest; the failures are reported together at the end in a red notice.
+    fn apply_rewind(&mut self, pending: PendingRewind) {
+        let total = pending.files.len();
+        let mut done = 0;
+        let mut failures: Vec<String> = Vec::new();
+        for file in pending.files {
+            // `Some(text)`: put the text back. `None`: delete the file.
+            let (result, verb) = match &file.target {
+                Some(text) => (restore::write_file(&self.root, &file.path, text), "write"),
+                None => (restore::delete_file(&self.root, &file.path), "delete"),
+            };
+            match result {
+                Ok(()) => {
+                    // As in `apply_restore`, the watcher's later sighting of
+                    // the same change is ignored as "no change".
+                    self.history
+                        .record_restore(&file.path, file.target, pending.playhead_id);
+                    done += 1;
+                }
+                Err(e) => failures.push(format!("could not {verb} {}: {e}", file.path.display())),
+            }
+        }
+        self.go_live();
+        if failures.is_empty() {
+            self.set_notice(
+                format!(
+                    "rewound {} to {}",
+                    plural::count(total, "file"),
+                    version_label(pending.playhead_id)
+                ),
+                false,
+            );
+        } else {
+            self.set_notice(
+                format!(
+                    "rewound {done} of {}; {}",
+                    plural::count(total, "file"),
+                    failures.join("; ")
+                ),
+                true,
+            );
+        }
     }
 
     pub fn quit(&mut self) {
@@ -1921,6 +2013,153 @@ mod tests {
                 .unwrap()
                 .text
                 .contains("nothing to restore")
+        );
+    }
+
+    // ---- rewind everything (`R`) ----
+
+    // a.txt: start "one", #1 "two", #2 "three". b.txt: created at #3.
+    // c.txt: start "keep", deleted at #4. Playhead on #1, the disk as the
+    // history left it: so `R` should restore a, delete b and re-create c.
+    fn rewind_app(root: &Path) -> App {
+        let mut h = History::new();
+        h.set_start(PathBuf::from("a.txt"), "one\n".into());
+        h.set_start(PathBuf::from("c.txt"), "keep\n".into());
+        h.finish_baseline(crate::snapshot::BaselineSource::Start);
+        h.record(Path::new("a.txt"), Some("two\n".into())); // #1
+        h.record(Path::new("a.txt"), Some("three\n".into())); // #2
+        h.record(Path::new("b.txt"), Some("new\n".into())); // #3
+        h.record(Path::new("c.txt"), None); // #4
+        fs::write(root.join("a.txt"), "three\n").unwrap();
+        fs::write(root.join("b.txt"), "new\n").unwrap();
+        let mut app = App::new(root.to_path_buf(), h);
+        app.set_playhead(0); // #1
+        app.live = false;
+        app
+    }
+
+    #[test]
+    fn capital_r_then_n_writes_nothing() {
+        let root = crate::git::tests::temp("rewind-cancel");
+        let mut app = rewind_app(&root);
+        app.handle_key(key(KeyCode::Char('R')));
+        assert_eq!(app.pending_rewind.as_ref().unwrap().files.len(), 3);
+        app.handle_key(key(KeyCode::Char('n')));
+        assert!(app.pending_rewind.is_none());
+        assert_eq!(fs::read_to_string(root.join("a.txt")).unwrap(), "three\n");
+        assert!(root.join("b.txt").exists());
+        assert!(!root.join("c.txt").exists());
+        assert_eq!(app.history.snapshots.len(), 4);
+    }
+
+    #[test]
+    fn capital_r_then_y_rewinds_every_file_with_one_snapshot_each() {
+        let root = crate::git::tests::temp("rewind-confirm");
+        let mut app = rewind_app(&root);
+        app.handle_key(key(KeyCode::Char('R')));
+        app.handle_key(key(KeyCode::Char('y')));
+        assert!(app.pending_rewind.is_none());
+        assert_eq!(fs::read_to_string(root.join("a.txt")).unwrap(), "two\n");
+        assert!(!root.join("b.txt").exists());
+        assert_eq!(fs::read_to_string(root.join("c.txt")).unwrap(), "keep\n");
+        // One new snapshot per file, each labeled "restored from #1".
+        assert_eq!(app.history.snapshots.len(), 7);
+        let new = &app.history.snapshots[4..];
+        assert!(new.iter().all(|s| s.restored_from == Some(1)));
+        let kinds: Vec<(&str, ChangeKind)> = new
+            .iter()
+            .map(|s| (s.path.to_str().unwrap(), s.kind))
+            .collect();
+        assert_eq!(
+            kinds,
+            vec![
+                ("a.txt", ChangeKind::Modified),
+                ("b.txt", ChangeKind::Deleted),
+                ("c.txt", ChangeKind::Created),
+            ]
+        );
+        // The watcher then reports the same changes: no extra snapshots.
+        assert!(!app.apply(WatchMsg::Changed("b.txt".into(), None)));
+        assert_eq!(app.history.snapshots.len(), 7);
+        assert!(app.live);
+        let notice = app.notice.as_ref().unwrap();
+        assert!(!notice.is_error);
+        assert_eq!(notice.text, "rewound 3 files to #1");
+    }
+
+    #[test]
+    fn a_file_deleted_by_a_rewind_shows_as_deleted_and_r_brings_it_back() {
+        let root = crate::git::tests::temp("rewind-undo-delete");
+        let mut app = rewind_app(&root);
+        app.handle_key(key(KeyCode::Char('R')));
+        app.handle_key(key(KeyCode::Char('y')));
+        // Select b.txt (deleted by the rewind) and look at its diff.
+        let row = app
+            .files()
+            .iter()
+            .position(|f| f.path == Path::new("b.txt"))
+            .unwrap();
+        app.selected = row;
+        let current = app.current_diff().unwrap();
+        assert_eq!(current.kind, ChangeKind::Deleted);
+        assert_eq!(current.restored_from, Some(1));
+        // `r` on it: re-create what the AI had made.
+        app.handle_key(key(KeyCode::Char('r')));
+        assert_eq!(
+            app.pending_restore.as_ref().unwrap().what,
+            "re-create deleted file"
+        );
+        app.handle_key(key(KeyCode::Char('y')));
+        assert_eq!(fs::read_to_string(root.join("b.txt")).unwrap(), "new\n");
+    }
+
+    #[test]
+    fn a_failing_file_does_not_stop_the_others_and_is_reported_in_red() {
+        let root = crate::git::tests::temp("rewind-partial");
+        let mut h = History::new();
+        h.record(Path::new("a.txt"), Some("one\n".into())); // #1
+        h.record(Path::new("a.txt"), Some("two\n".into())); // #2
+        h.record(Path::new("blocked/x.txt"), Some("x\n".into())); // #3
+        h.record(Path::new("blocked/x.txt"), Some("y\n".into())); // #4
+        h.record(Path::new("z.txt"), Some("z\n".into())); // #5
+        fs::write(root.join("a.txt"), "two\n").unwrap();
+        fs::write(root.join("z.txt"), "z\n").unwrap();
+        // "blocked" is a plain file, so writing blocked/x.txt must fail.
+        fs::write(root.join("blocked"), "i am a file").unwrap();
+        let mut app = App::new(root.clone(), h);
+        app.set_playhead(2); // #3
+        app.live = false;
+        app.handle_key(key(KeyCode::Char('R')));
+        // Touched after #3: blocked/x.txt (its write will fail) and z.txt
+        // (created later, so it gets deleted). a.txt isn't in the plan.
+        assert_eq!(app.pending_rewind.as_ref().unwrap().files.len(), 2);
+        app.handle_key(key(KeyCode::Char('y')));
+        assert!(!root.join("z.txt").exists());
+        let notice = app.notice.as_ref().unwrap();
+        assert!(notice.is_error);
+        assert!(
+            notice
+                .text
+                .starts_with("rewound 1 of 2 files; could not write blocked/x.txt:"),
+            "{}",
+            notice.text
+        );
+        assert_eq!(app.history.snapshots.len(), 6, "one snapshot, for z.txt");
+    }
+
+    #[test]
+    fn capital_r_says_already_matches_when_nothing_needs_changing() {
+        let root = crate::git::tests::temp("rewind-matches");
+        let mut app = rewind_app(&root);
+        app.go_live(); // the playhead is the newest snapshot: nothing is newer
+        app.handle_key(key(KeyCode::Char('R')));
+        assert!(app.pending_rewind.is_none());
+        assert!(
+            app.notice
+                .as_ref()
+                .unwrap()
+                .text
+                .contains("already matches #4")
         );
     }
 }

@@ -16,9 +16,10 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, List, ListItem, ListState, Paragraph};
 
-use crate::app::{App, CompareMode, FileEntry, PendingRestore};
+use crate::app::{App, CompareMode, FileEntry, PendingRestore, PendingRewind};
 use crate::diff::{DiffLine, LineKind, hunk_header};
 use crate::plural;
+use crate::restore::Change;
 use crate::snapshot::ChangeKind;
 use crate::timeline::timeline_ticks;
 
@@ -96,6 +97,9 @@ pub fn draw(frame: &mut Frame, app: &App) {
     }
     if let Some(pending) = &app.pending_restore {
         draw_restore_confirm(frame, frame.area(), app, pending);
+    }
+    if let Some(pending) = &app.pending_rewind {
+        draw_rewind_confirm(frame, frame.area(), app, pending);
     }
 }
 
@@ -600,8 +604,10 @@ const HELP: &[(&str, &str)] = &[
     ("Shift+← →  H", "jump 10 snapshots back / forward"),
     ("Home", "first snapshot (pauses live)"),
     ("End  L", "newest snapshot, back to live"),
-    ("j  k  g", "scroll the diff down / up / to the top"),
-    ("PgDn  PgUp", "scroll the diff by 10"),
+    (
+        "j  k  g",
+        "scroll the diff down / up / to the top (PgDn PgUp: by 10)",
+    ),
     ("[  ]", "previous / next turn (its last snapshot)"),
     ("v", "compare mode: step, turn, session"),
     ("m  M", "mark file / whole turn reviewed (✓)"),
@@ -610,6 +616,7 @@ const HELP: &[(&str, &str)] = &[
         "d  r",
         "dismiss this file's flags / restore it to the playhead",
     ),
+    ("R", "rewind every file to the playhead"),
     ("Tab", "show / hide the file list (narrow)"),
     ("?", "this help"),
     ("q  Esc  Ctrl+C", "quit"),
@@ -742,6 +749,102 @@ fn draw_restore_confirm(frame: &mut Frame, area: Rect, app: &App, pending: &Pend
     let want_h = lines.len() as u16 + 2;
     let w = want_w.min(area.width);
     let h = want_h.min(area.height);
+    let popup = Rect::new(
+        area.x + (area.width - w) / 2,
+        area.y + (area.height - h) / 2,
+        w,
+        h,
+    );
+    frame.render_widget(Clear, popup);
+    frame.render_widget(
+        Paragraph::new(lines).block(Block::bordered().title(title).title_bottom(footer)),
+        popup,
+    );
+}
+
+// The confirmation popup for `R` (rewind every file). Like the one for `r`,
+// but with one line per file. If the lines don't fit the screen, the list is
+// cut short and ends with "... and N more"; the title, the red delete count,
+// the AI warning and the footer always stay visible.
+fn draw_rewind_confirm(frame: &mut Frame, area: Rect, app: &App, pending: &PendingRewind) {
+    let time = app
+        .history
+        .get(pending.playhead_id)
+        .map(|s| s.time.format("%H:%M:%S").to_string())
+        .unwrap_or_default();
+    let title = format!(
+        " Rewind {} to #{} ({time})? ",
+        plural::count(pending.files.len(), "file"),
+        pending.playhead_id
+    );
+    let footer = " y rewind · any other key cancels ";
+
+    // The lines that are always there, above and below the file list.
+    let deletes = pending
+        .files
+        .iter()
+        .filter(|f| f.change == Change::Delete)
+        .count();
+    let mut top = Vec::new();
+    if deletes > 0 {
+        // Deleting is the dangerous part, so it is red and always on screen.
+        top.push(Line::from(Span::styled(
+            format!("{} will be deleted", plural::count(deletes, "file")),
+            RED,
+        )));
+    }
+    let mut bottom = Vec::new();
+    // The AI may still be mid-edit: warn that it could overwrite this.
+    if app.is_editing() {
+        bottom.push(Line::from(Span::styled(
+            "The AI is still editing; it may overwrite this.",
+            YELLOW,
+        )));
+    }
+
+    // How many file lines fit: the screen height, minus the 2 border rows
+    // and the fixed lines. If they don't all fit, the last row says how many
+    // are hidden, so it takes one slot itself.
+    let room = (area.height as usize).saturating_sub(2 + top.len() + bottom.len());
+    let shown = if pending.files.len() <= room {
+        pending.files.len()
+    } else {
+        room.saturating_sub(1)
+    };
+    let mut lines = top;
+    // Pad the verbs to one width so the paths line up.
+    let label_w = pending
+        .files
+        .iter()
+        .map(|f| f.change.label().chars().count())
+        .max()
+        .unwrap_or(0);
+    for file in pending.files.iter().take(shown) {
+        let label = file.change.label();
+        let style = if file.change == Change::Delete {
+            RED
+        } else {
+            Style::new()
+        };
+        lines.push(Line::from(vec![
+            Span::styled(format!("{label:<label_w$}"), style),
+            Span::raw(format!("  {}", file.path.display())),
+        ]));
+    }
+    if shown < pending.files.len() {
+        lines.push(Line::from(Span::styled(
+            format!("... and {} more", pending.files.len() - shown),
+            DIM,
+        )));
+    }
+    lines.extend(bottom);
+
+    // Sized like `draw_restore_confirm`: wide enough for the title, the
+    // footer and the longest line, then centered.
+    let content_w = lines.iter().map(|l| l.width()).max().unwrap_or(0) as u16 + 4;
+    let chrome_w = title.chars().count().max(footer.chars().count()) as u16 + 2;
+    let w = content_w.max(chrome_w).min(area.width);
+    let h = (lines.len() as u16 + 2).min(area.height);
     let popup = Rect::new(
         area.x + (area.width - w) / 2,
         area.y + (area.height - h) / 2,
@@ -1507,6 +1610,63 @@ mod tests {
         let screen = render(&app, 80, 20);
         println!("{screen}");
         assert!(screen.contains("still editing"));
+    }
+
+    #[test]
+    fn rewind_popup_with_many_files_fits_60x20() {
+        use crate::restore::{Change, PlannedFile};
+        let mut app = fake_app();
+        // 30 files: 3 deletes and 27 restores. Far more than 20 rows.
+        let files: Vec<PlannedFile> = (0..30)
+            .map(|i| {
+                let gone = i < 3;
+                PlannedFile {
+                    path: PathBuf::from(format!("src/file{i:02}.rs")),
+                    target: if gone { None } else { Some("x\n".to_string()) },
+                    change: if gone {
+                        Change::Delete
+                    } else {
+                        Change::Restore {
+                            added: 3,
+                            removed: 8,
+                        }
+                    },
+                }
+            })
+            .collect();
+        app.pending_rewind = Some(PendingRewind {
+            playhead_id: 1,
+            files,
+        });
+        let screen = render(&app, 60, 20);
+        println!("{screen}");
+        assert!(screen.contains("Rewind 30 files to #1 (22:15:19)?"));
+        assert!(screen.contains("3 files will be deleted"));
+        assert!(screen.contains("delete"));
+        assert!(screen.contains("restore +3 -8"));
+        assert!(screen.contains("src/file00.rs"));
+        assert!(screen.contains("... and "), "{screen}");
+        assert!(!screen.contains("src/file29.rs"));
+        assert!(screen.contains("y rewind · any other key cancels"));
+        assert_eq!(screen.lines().count(), 20);
+    }
+
+    #[test]
+    fn rewind_popup_lists_everything_when_it_fits_and_says_one_file_singular() {
+        use crate::restore::{Change, PlannedFile};
+        let mut app = fake_app();
+        app.pending_rewind = Some(PendingRewind {
+            playhead_id: 1,
+            files: vec![PlannedFile {
+                path: PathBuf::from("a.txt"),
+                target: None,
+                change: Change::Delete,
+            }],
+        });
+        let screen = render(&app, 60, 20);
+        assert!(screen.contains("Rewind 1 file to #1"), "{screen}");
+        assert!(screen.contains("1 file will be deleted"), "{screen}");
+        assert!(!screen.contains("more"));
     }
 
     #[test]

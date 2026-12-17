@@ -101,6 +101,20 @@ overwrite your restore. Press `y` to go ahead; any other key cancels. The
 restore itself is saved as its own snapshot, so the diff header and timeline
 show where it came from.
 
+Press `R` to rewind **every** file to the playhead at once. Rewind looks at
+each file that changed after the playhead and plans what it would take to put
+it back: restore its earlier text, re-create it if it was deleted, or delete it
+if it didn't exist yet. Files that already match are skipped. The popup lists
+one line per file ("restore +3 -8", "re-create", "delete"), counts the deletions
+in red, and shows "... and N more" if the list is long. Press `y` to go ahead;
+any other key cancels. Each file gets its own "restored from" snapshot, and if
+one file can't be written the rest still go ahead and the failures are listed
+at the end.
+
+Tip: put the playhead at the end of a turn with `[` or `]` and press `R` to
+undo every turn after it. Changed your mind? A file deleted by `R` shows as
+deleted in the diff, and `r` on it brings it back.
+
 ### Risky-change flags
 
 Some changes deserve a second look, so Rewind puts a red `!` next to the file
