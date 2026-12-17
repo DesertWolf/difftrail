@@ -9,6 +9,7 @@
 //       start.jsonl               one line per file: its path and hash
 //       baseline.jsonl            same, for the baseline (left out if equal to start)
 //       snapshots.jsonl           one line per snapshot, appended as it happens
+//       marks.jsonl               review marks added / taken away (see review.rs)
 //
 // The crates used here:
 //   - serde:      turns our structs into text and back. We only write
@@ -47,6 +48,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::debuglog;
 use crate::git::{Baseline, BaselineMode, Git};
+use crate::review::{MarkEvent, Reviews};
 use crate::snapshot::{BaselineSource, ChangeKind, History, Snapshot};
 use crate::watcher::WatchMsg;
 
@@ -329,6 +331,9 @@ impl Store {
             write_atomic(&path, &fixed).map_err(LoadError::damaged)?;
         }
 
+        // 4. review marks: like snapshots, keep the good lines.
+        let marks = self.read_marks(&dir.join("marks.jsonl"), &mut notes)?;
+
         Ok(Loaded {
             name: name.to_string(),
             source: meta.source(),
@@ -336,8 +341,50 @@ impl Store {
             start,
             baseline,
             snapshots,
+            marks,
             notes,
         })
+    }
+
+    // marks.jsonl, if there is one (sessions from before v0.2 have none).
+    // A damaged line is skipped, and the file is rewritten without it so new
+    // marks can be appended safely.
+    fn read_marks(
+        &self,
+        path: &Path,
+        notes: &mut Vec<String>,
+    ) -> Result<Vec<MarkEvent>, LoadError> {
+        let bytes = match fs::read(path) {
+            Ok(b) => b,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(LoadError::damaged(e)),
+        };
+        let mut marks = Vec::new();
+        let mut fixed = Vec::new();
+        let mut dropped = 0;
+        for line in bytes.split(|b| *b == b'\n').filter(|l| !l.is_empty()) {
+            match serde_json::from_slice::<MarkEvent>(line) {
+                Ok(event) => {
+                    marks.push(event);
+                    fixed.extend_from_slice(line);
+                    fixed.push(b'\n');
+                }
+                Err(e) => {
+                    dropped += 1;
+                    debuglog::write(format!("marks.jsonl: {e}"));
+                }
+            }
+        }
+        if dropped > 0 {
+            notes.push(format!(
+                "history: skipped {} in marks.jsonl",
+                crate::plural::count(dropped, "damaged line")
+            ));
+        }
+        if fixed != bytes {
+            write_atomic(path, &fixed).map_err(LoadError::damaged)?;
+        }
+        Ok(marks)
     }
 
     fn read_files(&self, path: &Path) -> Result<HashMap<PathBuf, String>, LoadError> {
@@ -499,6 +546,7 @@ pub struct Loaded {
     pub start: HashMap<PathBuf, String>,
     pub baseline: HashMap<PathBuf, String>,
     pub snapshots: Vec<Snapshot>,
+    pub marks: Vec<MarkEvent>,
     pub notes: Vec<String>, // problems found while loading, for the status bar
 }
 
@@ -518,6 +566,8 @@ pub struct Opened {
     pub saver: Option<Saver>,
     // The old session's history, when resuming.
     pub history: Option<History>,
+    // The old session's review marks (empty for a new session).
+    pub reviews: Reviews,
     pub turn_gap: Duration,
     // Things to tell the user once, in the status bar.
     pub notes: Vec<String>,
@@ -558,6 +608,7 @@ pub fn open(root: &Path, git: &Git, opts: &Options, baseline: &Baseline) -> Open
         return Opened {
             saver: None,
             history: None,
+            reviews: Reviews::default(),
             turn_gap: default_gap,
             notes,
         };
@@ -613,9 +664,14 @@ pub fn open(root: &Path, git: &Git, opts: &Options, baseline: &Baseline) -> Open
             None
         }
     };
+    let reviews = resumed
+        .as_ref()
+        .map(|l| Reviews::from_events(&l.marks))
+        .unwrap_or_default();
     Opened {
         saver,
         history: resumed.map(Loaded::into_history),
+        reviews,
         turn_gap,
         notes,
     }
@@ -629,6 +685,7 @@ enum SaveMsg {
     Baseline(PathBuf, String),
     BaselineDone(BaselineSource),
     Snapshot(Box<Snapshot>),
+    Mark(MarkEvent),
 }
 
 // Numbers for the help popup: how big .rewind/ is.
@@ -721,6 +778,7 @@ impl Saver {
             start_hashes: HashMap::new(),
             base_hashes: HashMap::new(),
             snaps_out,
+            marks_out: None,
             written,
             errors: err_tx,
             reported: false,
@@ -785,6 +843,13 @@ impl Saver {
         }
     }
 
+    // Call with the review marks the user just added or took away.
+    pub fn save_marks(&self, events: Vec<MarkEvent>) {
+        for event in events {
+            self.send(SaveMsg::Mark(event));
+        }
+    }
+
     // The first problem the writer hit (disk full, ...), once.
     pub fn take_error(&self) -> Option<String> {
         self.errors.try_recv().ok()
@@ -825,6 +890,8 @@ struct Writer {
     // The price: until `flush()` the bytes may still be in memory, and a crash
     // would lose them. So after each snapshot line we flush.
     snaps_out: BufWriter<File>,
+    // marks.jsonl, opened the first time a mark is saved.
+    marks_out: Option<BufWriter<File>>,
     written: Arc<AtomicU64>,
     errors: Sender<String>,
     reported: bool,
@@ -870,6 +937,23 @@ impl Writer {
                 };
                 let bytes = write_line(&mut self.snaps_out, &rec)?;
                 self.snaps_out.flush()?; // now it is really in the file
+                self.written.fetch_add(bytes, Ordering::Relaxed);
+            }
+            SaveMsg::Mark(event) => {
+                // `if let ... else` opens the file only the first time. After
+                // that `marks_out` holds it and we reuse it.
+                let out = match &mut self.marks_out {
+                    Some(out) => out,
+                    None => {
+                        let file = OpenOptions::new()
+                            .create(true)
+                            .append(true)
+                            .open(self.dir.join("marks.jsonl"))?;
+                        self.marks_out.insert(BufWriter::new(file))
+                    }
+                };
+                let bytes = write_line(out, &event)?;
+                out.flush()?;
                 self.written.fetch_add(bytes, Ordering::Relaxed);
             }
         }
@@ -1389,6 +1473,64 @@ mod tests {
         o.new_session = true;
         let fresh = open_and_close(&root, &o, &start_baseline());
         assert!(fresh.history.is_none());
+    }
+
+    #[test]
+    fn review_marks_are_saved_and_come_back_on_resume() {
+        use crate::review::{Mark, MarkEvent};
+        let root = temp("marks-resume");
+        save_sample(&root, BaselineSource::Start);
+        let a = Mark::of(&p("a.txt"), Some("three\n"));
+        let gone = Mark::of(&p("sub dir/b.txt"), None);
+
+        // Reopen the session and mark two files, then take one mark away.
+        let opened = open(
+            &root,
+            &Git::system(),
+            &opts(BaselineMode::Auto),
+            &start_baseline(),
+        );
+        let saver = opened.saver.unwrap();
+        saver.save_marks(vec![
+            MarkEvent::now(a.clone(), true),
+            MarkEvent::now(gone.clone(), true),
+            MarkEvent::now(gone.clone(), false),
+        ]);
+        saver.finish();
+
+        let again = open(
+            &root,
+            &Git::system(),
+            &opts(BaselineMode::Auto),
+            &start_baseline(),
+        );
+        again.saver.unwrap().finish();
+        assert!(again.reviews.is_reviewed(&a));
+        assert!(!again.reviews.is_reviewed(&gone));
+        assert!(again.notes.is_empty(), "{:?}", again.notes);
+    }
+
+    #[test]
+    fn a_damaged_marks_line_is_skipped_and_noted() {
+        use crate::review::{Mark, MarkEvent};
+        let root = temp("marks-damaged");
+        save_sample(&root, BaselineSource::Start);
+        let name = Store::new(&root).session_names().pop().unwrap();
+        let file = root.join(".rewind/sessions").join(name).join("marks.jsonl");
+        let good = MarkEvent::now(Mark::of(&p("a.txt"), Some("three\n")), true);
+        let text = format!("{}\n{{\"pa", serde_json::to_string(&good).unwrap());
+        fs::write(&file, text).unwrap();
+
+        let (loaded, _) = Store::new(&root).load_latest();
+        let loaded = loaded.unwrap();
+        assert_eq!(loaded.marks, vec![good]);
+        assert!(
+            loaded.notes.iter().any(|n| n.contains("marks.jsonl")),
+            "{:?}",
+            loaded.notes
+        );
+        // Rewritten without the bad line, ending in a newline.
+        assert!(fs::read_to_string(&file).unwrap().ends_with("}\n"));
     }
 
     #[test]

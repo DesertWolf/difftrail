@@ -28,6 +28,7 @@ mod diff;
 mod git;
 mod logmode;
 mod plural;
+mod review;
 mod rules;
 mod snapshot;
 mod store;
@@ -174,6 +175,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let store::Opened {
         saver,
         history,
+        reviews,
         turn_gap,
         notes,
     } = opened;
@@ -218,6 +220,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         app = app
             .with_turn_gap(turn_gap)
             .with_saved(saved_info)
+            .with_reviews(reviews)
             .with_notes(&notes);
         // `ratatui::init()` switches to the ALTERNATE screen (a separate
         // screen with no scrollback, like vim uses) and raw mode, and
@@ -312,6 +315,10 @@ fn run_tui(
             match event::read()? {
                 Event::Key(key) if key.kind == KeyEventKind::Press => {
                     app.handle_key(key); // `&mut self`: state changes here
+                    // A key may have added or taken away review marks.
+                    if let Some(saver) = saver {
+                        saver.save_marks(app.take_mark_events());
+                    }
                     dirty = true;
                 }
                 Event::Resize(..) => {

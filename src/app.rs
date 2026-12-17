@@ -9,6 +9,7 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use crate::diff::{FileDiff, diff_text};
 use crate::plural;
+use crate::review::{Mark, MarkEvent, Reviews};
 use crate::snapshot::{ChangeKind, History, Snapshot};
 use crate::store::SavedInfo;
 use crate::turns::{self, DEFAULT_GAP, Turn};
@@ -67,6 +68,10 @@ pub struct App {
     pub notice: Option<Notice>,
     // Where history is saved and how big it is; None with `--no-save`.
     pub saved: Option<SavedInfo>,
+    // Which file versions you have marked as reviewed (see review.rs).
+    pub reviews: Reviews,
+    // Marks changed since main.rs last asked, waiting to be saved.
+    mark_events: Vec<MarkEvent>,
 }
 
 pub struct Notice {
@@ -112,6 +117,8 @@ impl App {
             head_files: 0,
             notice: None,
             saved: None,
+            reviews: Reviews::default(),
+            mark_events: Vec::new(),
         }
     }
 
@@ -123,6 +130,11 @@ impl App {
 
     pub fn with_saved(mut self, saved: Option<SavedInfo>) -> Self {
         self.saved = saved;
+        self
+    }
+
+    pub fn with_reviews(mut self, reviews: Reviews) -> Self {
+        self.reviews = reviews;
         self
     }
 
@@ -474,7 +486,109 @@ impl App {
             KeyCode::PageDown => self.scroll_down(10),
             KeyCode::PageUp => self.scroll_up(10),
             KeyCode::Char('g') => self.scroll = 0,
+            KeyCode::Char('m') => self.toggle_reviewed(),
+            KeyCode::Char('M') => self.mark_turn_reviewed(),
+            KeyCode::Char('n') => self.next_unreviewed(),
             _ => {}
+        }
+    }
+
+    // ---- review marks ----
+
+    // The mark for `path` as it is at the playhead.
+    fn mark_for(&self, path: &Path) -> Mark {
+        Mark::of(path, self.history.contents_at(path, self.playhead_id()))
+    }
+
+    // Has this file, as it is at the playhead, been marked as reviewed?
+    pub fn is_reviewed(&self, path: &Path) -> bool {
+        self.reviews.is_reviewed(&self.mark_for(path))
+    }
+
+    // (reviewed, total) for the files in the list right now.
+    pub fn review_counts(&self) -> (usize, usize) {
+        let paths = self.listed_paths();
+        let done = paths.iter().filter(|p| self.is_reviewed(p)).count();
+        (done, paths.len())
+    }
+
+    // Record a change to the marks: in memory now, on disk soon (main.rs
+    // collects `mark_events` with `take_mark_events` and hands them to the saver).
+    fn set_reviewed(&mut self, mark: Mark, reviewed: bool) {
+        let event = MarkEvent::now(mark, reviewed);
+        self.reviews.apply(&event);
+        self.mark_events.push(event);
+    }
+
+    // Hand over the marks changed since the last call. `std::mem::take`
+    // swaps in an empty Vec and gives us the old one, without copying it.
+    pub fn take_mark_events(&mut self) -> Vec<MarkEvent> {
+        std::mem::take(&mut self.mark_events)
+    }
+
+    // `m`: mark the selected file reviewed, or take the mark away again.
+    pub fn toggle_reviewed(&mut self) {
+        let Some(path) = self
+            .listed_paths()
+            .get(self.selected)
+            .map(|p| p.to_path_buf())
+        else {
+            return;
+        };
+        let mark = self.mark_for(&path);
+        let reviewed = !self.reviews.is_reviewed(&mark);
+        self.set_reviewed(mark, reviewed);
+    }
+
+    // `M`: mark every file of the playhead's turn as reviewed, as they are
+    // at the playhead. "I've looked at everything the AI did in this step."
+    pub fn mark_turn_reviewed(&mut self) {
+        let Some(turn) = self.playhead_turn() else {
+            return;
+        };
+        // Collect owned paths first: `files_touched` borrows `self.history`,
+        // and `set_reviewed` needs `&mut self`. Both at once isn't allowed.
+        let paths: Vec<PathBuf> = turns::files_touched(&self.history, &turn, self.playhead)
+            .into_iter()
+            .map(Path::to_path_buf)
+            .collect();
+        let mut newly = 0;
+        for path in &paths {
+            let mark = self.mark_for(path);
+            if !self.reviews.is_reviewed(&mark) {
+                self.set_reviewed(mark, true);
+                newly += 1;
+            }
+        }
+        let (n, total) = self.turn_position().unwrap_or((1, 1));
+        let text = if newly == 0 {
+            format!("turn {n}/{total}: already reviewed")
+        } else {
+            format!(
+                "turn {n}/{total}: marked {} as reviewed",
+                plural::count(newly, "file")
+            )
+        };
+        self.set_notice(text, false);
+    }
+
+    // `n`: select the next file in the list that isn't reviewed yet,
+    // wrapping around to the top.
+    pub fn next_unreviewed(&mut self) {
+        let paths = self.listed_paths();
+        let count = paths.len();
+        // Look at the rows after the selected one first, then wrap: offsets
+        // 1, 2, ... count (the last one is the selected row itself).
+        let found = (1..=count)
+            .map(|offset| (self.selected + offset) % count)
+            .find(|&row| !self.is_reviewed(paths[row]));
+        match found {
+            Some(row) => {
+                self.selected = row;
+                self.scroll = 0;
+            }
+            None if count > 0 => self.set_notice("every file here is reviewed".to_string(), false),
+            None => {}
         }
     }
 
@@ -1360,5 +1474,89 @@ mod tests {
             Some("found".into()),
         ));
         assert!(!app.is_editing());
+    }
+
+    // ---- review marks ----
+
+    #[test]
+    fn m_toggles_the_selected_file_and_queues_the_change_for_saving() {
+        let mut app = app_with_files(); // c.txt, b.txt, a.txt (newest first)
+        app.handle_key(key(KeyCode::Char('m')));
+        assert!(app.is_reviewed(Path::new("c.txt")));
+        assert!(!app.is_reviewed(Path::new("b.txt")));
+        assert_eq!(app.review_counts(), (1, 3));
+        app.handle_key(key(KeyCode::Char('m'))); // and off again
+        assert!(!app.is_reviewed(Path::new("c.txt")));
+        let events = app.take_mark_events();
+        assert_eq!(events.len(), 2);
+        assert!(events[0].reviewed && !events[1].reviewed);
+        assert!(app.take_mark_events().is_empty(), "handed over only once");
+    }
+
+    #[test]
+    fn a_new_edit_clears_the_mark_but_going_back_in_time_shows_it_again() {
+        let mut app = app_with_files();
+        app.handle_key(key(KeyCode::Char('m'))); // c.txt as of snapshot 3
+        app.apply(WatchMsg::Changed("c.txt".into(), Some("changed\n".into())));
+        assert!(!app.is_reviewed(Path::new("c.txt")), "the AI changed it");
+        app.handle_key(key(KeyCode::Left)); // back to snapshot 3
+        assert!(
+            app.is_reviewed(Path::new("c.txt")),
+            "that version was reviewed"
+        );
+    }
+
+    #[test]
+    fn n_jumps_to_the_next_unreviewed_file_and_wraps() {
+        let mut app = app_with_files();
+        app.handle_key(key(KeyCode::Down)); // b.txt
+        app.handle_key(key(KeyCode::Char('m')));
+        app.handle_key(key(KeyCode::Char('n')));
+        assert_eq!(app.selected, 2); // a.txt
+        app.handle_key(key(KeyCode::Char('m')));
+        app.handle_key(key(KeyCode::Char('n')));
+        assert_eq!(app.selected, 0); // wrapped to c.txt
+        app.handle_key(key(KeyCode::Char('m')));
+        app.handle_key(key(KeyCode::Char('n'))); // nothing left
+        assert_eq!(app.selected, 0);
+        assert!(app.notice.as_ref().unwrap().text.contains("every file"));
+    }
+
+    #[test]
+    fn capital_m_marks_every_file_of_the_turn() {
+        use chrono::TimeDelta;
+        let mut h = History::new();
+        h.record(Path::new("old.txt"), Some("1\n".into())); // turn 1
+        h.record(Path::new("a.txt"), Some("1\n".into())); // turn 2
+        h.record(Path::new("b.txt"), Some("1\n".into()));
+        // Put a long pause before snapshot 2, so it starts a new turn.
+        let t0 = h.snapshots[0].time;
+        h.snapshots[1].time = t0 + TimeDelta::seconds(60);
+        h.snapshots[2].time = t0 + TimeDelta::seconds(61);
+        let mut app = App::new(PathBuf::from("/proj"), h);
+        app.handle_key(key(KeyCode::Char('M')));
+        assert!(app.is_reviewed(Path::new("a.txt")));
+        assert!(app.is_reviewed(Path::new("b.txt")));
+        assert!(!app.is_reviewed(Path::new("old.txt")), "another turn");
+        assert!(app.notice.as_ref().unwrap().text.contains("2 files"));
+        app.handle_key(key(KeyCode::Char('M')));
+        assert!(
+            app.notice
+                .as_ref()
+                .unwrap()
+                .text
+                .contains("already reviewed")
+        );
+        assert_eq!(app.take_mark_events().len(), 2);
+    }
+
+    #[test]
+    fn review_keys_are_safe_with_no_snapshots() {
+        let mut app = App::new(PathBuf::from("/proj"), History::new());
+        for c in ['m', 'M', 'n'] {
+            app.handle_key(key(KeyCode::Char(c)));
+        }
+        assert!(app.take_mark_events().is_empty());
+        assert_eq!(app.review_counts(), (0, 0));
     }
 }
