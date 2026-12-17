@@ -1,7 +1,47 @@
 [package]
-name = "rewind"
+# The crate is published as "rewind-tui" because "rewind" is already taken on
+# crates.io. The command you run is still `rewind` (see [[bin]] below).
+name = "rewind-tui"
 version = "0.1.0"
 edition = "2024"
+description = "Watch your AI coding partner's file changes live, as a scrollable timeline of diffs"
+license = "MIT"
+repository = "https://github.com/DesertWolf/rewind"
+homepage = "https://github.com/DesertWolf/rewind"
+readme = "README.md"
+keywords = ["diff", "tui", "ai", "watch", "review"]
+categories = ["command-line-utilities", "development-tools"]
+
+[[bin]]
+name = "rewind"
+path = "src/main.rs"
+
+# --- Packaging -------------------------------------------------------------
+
+# Release settings for `dist` that apply to this package (the rest live in
+# dist-workspace.toml).
+[package.metadata.dist]
+# Name the Homebrew formula after the command, so it's `brew install rewind`.
+formula = "rewind"
+
+# Build a Debian/Ubuntu package (.deb) on every release, with cargo-deb, and
+# attach it to the GitHub release next to the other downloads.
+[[package.metadata.dist.extra-artifacts]]
+artifacts = ["rewind_amd64.deb"]
+build = ["sh", "-c", "cargo install cargo-deb --locked && cargo deb --output rewind_amd64.deb"]
+
+# Settings for cargo-deb (`cargo deb` builds target/debian/*.deb).
+[package.metadata.deb]
+name = "rewind"
+maintainer = "DesertWolf"
+section = "devel"
+extended-description = """\
+Rewind watches a folder while an AI coding partner edits it and records each \
+real change as a snapshot, so you can review the diffs live or scroll back \
+through the history."""
+assets = [
+    ["target/release/rewind", "usr/bin/", "755"],
+]
 
 [dependencies]
 blake3 = "1.8.9"
@@ -14,3 +54,8 @@ serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 similar = "3.3.0"
 zstd = "0.14.5"
+
+# The profile that 'dist' will build with
+[profile.dist]
+inherits = "release"
+lto = "thin"
