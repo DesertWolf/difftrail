@@ -46,6 +46,10 @@ GitHub builds everything and makes the release page.
    - `rewind-tui-installer.ps1` (the PowerShell installer for Windows)
    - `rewind_amd64.deb` (Debian/Ubuntu)
    - and the Homebrew formula is pushed to `DesertWolf/homebrew-tap`.
+
+   To check it on your Mac: `brew upgrade DesertWolf/tap/rewind && rewind --version`.
+   Always use the full `DesertWolf/tap/rewind` name: a plain `rewind` means
+   an unrelated Homebrew app with the same name.
 5. **(Optional) crates.io:** `cargo publish` on your Mac. A version can never be
    re-uploaded or deleted from crates.io, only "yanked", so double check first.
 
