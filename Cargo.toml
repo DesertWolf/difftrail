@@ -2,7 +2,7 @@
 # The crate is published as "rewind-tui" because "rewind" is already taken on
 # crates.io. The command you run is still `rewind` (see [[bin]] below).
 name = "rewind-tui"
-version = "0.1.1"
+version = "0.2.0"
 edition = "2024"
 description = "Watch your AI coding partner's file changes live, as a scrollable timeline of diffs"
 license = "MIT"

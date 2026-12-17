@@ -10,6 +10,7 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use crate::diff::{FileDiff, diff_text};
 use crate::plural;
 use crate::review::{Mark, MarkEvent, Reviews};
+use crate::risk::{self, Risk};
 use crate::snapshot::{ChangeKind, History, Snapshot};
 use crate::store::SavedInfo;
 use crate::turns::{self, DEFAULT_GAP, Turn};
@@ -93,6 +94,8 @@ pub struct CurrentDiff {
     // (this turn's number, how many turns), both counting from 1.
     pub turn: Option<(usize, usize)>,
     pub diff: FileDiff,
+    // Risky things in this diff, shown above it (see risk.rs).
+    pub risks: Vec<Risk>,
 }
 
 impl App {
@@ -386,12 +389,14 @@ impl App {
                     self.history.start_of(path)
                 };
                 let d = diff_text(from.unwrap_or(""), now.unwrap_or(""));
+                let deleted = from.is_some() && now.is_none();
                 FileEntry {
                     path: path.to_path_buf(),
                     added: d.added,
                     removed: d.removed,
                     // Listed only because it differed at launch: no snapshot.
                     pre_existing: session && self.history.latest_for(path, p).is_none(),
+                    risks: risk::assess(path, &d, deleted),
                 }
             })
             .collect()
@@ -436,6 +441,7 @@ impl App {
             _ => return None,
         };
         let diff = diff_text(old.unwrap_or(""), new.unwrap_or(""));
+        let risks = risk::assess(path, &diff, old.is_some() && new.is_none());
         Some(CurrentDiff {
             path: path.to_path_buf(),
             id,
@@ -444,6 +450,7 @@ impl App {
             mode: self.mode,
             turn: self.turn_position(),
             diff,
+            risks,
         })
     }
 
@@ -489,6 +496,7 @@ impl App {
             KeyCode::Char('m') => self.toggle_reviewed(),
             KeyCode::Char('M') => self.mark_turn_reviewed(),
             KeyCode::Char('n') => self.next_unreviewed(),
+            KeyCode::Char('!') => self.next_flagged(),
             _ => {}
         }
     }
@@ -592,6 +600,23 @@ impl App {
         }
     }
 
+    // `!`: select the next file in the list with a risk flag, wrapping around.
+    pub fn next_flagged(&mut self) {
+        let files = self.files();
+        let count = files.len();
+        let found = (1..=count)
+            .map(|offset| (self.selected + offset) % count)
+            .find(|&row| !files[row].risks.is_empty());
+        match found {
+            Some(row) => {
+                self.selected = row;
+                self.scroll = 0;
+            }
+            None if count > 0 => self.set_notice("no flagged files here".to_string(), false),
+            None => {}
+        }
+    }
+
     pub fn quit(&mut self) {
         self.should_quit = true;
     }
@@ -687,7 +712,8 @@ impl App {
     pub fn scroll_down(&mut self, lines: u16) {
         let max = self
             .current_diff()
-            .map(|d| d.diff.rendered_lines().saturating_sub(1))
+            // The risk lines sit above the diff, so they count too.
+            .map(|d| (d.risks.len() + d.diff.rendered_lines()).saturating_sub(1))
             .unwrap_or(0);
         let max = u16::try_from(max).unwrap_or(u16::MAX);
         self.scroll = self.scroll.saturating_add(lines).min(max);
@@ -1558,5 +1584,31 @@ mod tests {
         }
         assert!(app.take_mark_events().is_empty());
         assert_eq!(app.review_counts(), (0, 0));
+    }
+
+    #[test]
+    fn bang_jumps_to_the_next_flagged_file() {
+        let mut h = History::new();
+        h.record(Path::new(".env"), Some("KEY=1\n".into()));
+        h.record(Path::new("src/a.rs"), Some("fn a() {}\n".into()));
+        h.record(Path::new("Cargo.toml"), Some("[package]\n".into()));
+        let mut app = App::new(PathBuf::from("/proj"), h);
+        // Newest first: Cargo.toml (flagged), src/a.rs, .env (flagged).
+        let flagged: Vec<bool> = app.files().iter().map(|f| !f.risks.is_empty()).collect();
+        assert_eq!(flagged, [true, false, true]);
+        app.handle_key(key(KeyCode::Char('!')));
+        assert_eq!(app.selected, 2);
+        app.handle_key(key(KeyCode::Char('!')));
+        assert_eq!(app.selected, 0, "wraps around");
+        let diff = app.current_diff().unwrap();
+        assert_eq!(diff.risks, [Risk::Dependencies]);
+    }
+
+    #[test]
+    fn bang_says_so_when_nothing_is_flagged() {
+        let mut app = app_with_files();
+        app.handle_key(key(KeyCode::Char('!')));
+        assert_eq!(app.selected, 0);
+        assert!(app.notice.as_ref().unwrap().text.contains("no flagged"));
     }
 }

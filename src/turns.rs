@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::diff::diff_text;
+use crate::risk::{self, Risk};
 use crate::snapshot::{History, Snapshot};
 
 // A turn is a range of snapshot indexes, inclusive at both ends. It is a tiny
@@ -89,6 +90,8 @@ pub struct FileTotals {
     // Session mode only: listed because it was already different from the
     // baseline at launch, with no snapshot of its own. Always false for turns.
     pub pre_existing: bool,
+    // Why this change deserves a closer look (empty if nothing stands out).
+    pub risks: Vec<Risk>,
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -125,9 +128,10 @@ pub fn summarize(history: &History, turn: &Turn, upto_index: usize) -> TurnSumma
         // Snapshot ids are index + 1. "As of id N" means snapshots 1..=N, so
         // `turn.first` (an index) is also the id of the snapshot just before
         // the turn, and `end + 1` is the id of snapshot `end`.
-        let before = history.contents_at(path, turn.first).unwrap_or("");
-        let after = history.contents_at(path, end + 1).unwrap_or("");
-        let d = diff_text(before, after);
+        let before = history.contents_at(path, turn.first);
+        let after = history.contents_at(path, end + 1);
+        let d = diff_text(before.unwrap_or(""), after.unwrap_or(""));
+        let deleted = before.is_some() && after.is_none();
         summary.added += d.added;
         summary.removed += d.removed;
         summary.files.push(FileTotals {
@@ -135,6 +139,7 @@ pub fn summarize(history: &History, turn: &Turn, upto_index: usize) -> TurnSumma
             added: d.added,
             removed: d.removed,
             pre_existing: false,
+            risks: risk::assess(path, &d, deleted),
         });
     }
     summary
