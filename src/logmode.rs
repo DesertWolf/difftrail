@@ -158,10 +158,8 @@ fn log_one(msg: WatchMsg, history: &mut History, show_diff: bool) {
 
 fn print_snapshot(history: &History, id: usize, show_diff: bool) {
     let Some(snap) = history.get(id) else { return };
-    let d = diff_text(
-        history.before(id).unwrap_or(""),
-        snap.contents.as_deref().unwrap_or(""),
-    );
+    let before = history.before(id);
+    let d = diff_text(before.unwrap_or(""), snap.contents.as_deref().unwrap_or(""));
     println!(
         "#{id} {} {} {} +{} -{}{}",
         snap.time.format("%H:%M:%S"),
@@ -171,6 +169,10 @@ fn print_snapshot(history: &History, id: usize, show_diff: bool) {
         d.removed,
         if snap.offline { " (while closed)" } else { "" }
     );
+    let deleted = before.is_some() && snap.contents.is_none();
+    for risk in crate::risk::assess(&snap.path, &d, deleted) {
+        println!("{RED}  ! {}{RESET}", risk.describe());
+    }
     if show_diff {
         print_diff(&d);
     }

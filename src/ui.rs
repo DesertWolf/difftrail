@@ -258,20 +258,28 @@ fn draw_file_list(frame: &mut Frame, area: Rect, app: &App, files: &[FileEntry])
             // ✓ = this version of the file is marked as reviewed (`m`); it
             // takes the place of the other two.
             let (dot, dot_style) = if app.is_reviewed(&f.path) {
-                ("✓ ", GREEN)
+                ("✓", GREEN)
             } else if f.pre_existing {
-                ("◦ ", DIM)
+                ("◦", DIM)
             } else if i == 0 {
-                ("● ", GREEN)
+                ("●", GREEN)
             } else {
-                ("  ", GREEN)
+                (" ", GREEN)
+            };
+            // A red `!` right after it (and a red name) = a risky change.
+            let flagged = !f.risks.is_empty();
+            let (flag, name_style) = if flagged {
+                ("!", RED.add_modifier(Modifier::BOLD))
+            } else {
+                (" ", Style::new())
             };
             let counts = format!(" +{} -{}", f.added, f.removed);
-            let room = inner_width.saturating_sub(dot.chars().count() + counts.chars().count());
+            let room = inner_width.saturating_sub(2 + counts.chars().count());
             let name = shorten_path(&f.path.display().to_string(), room);
             ListItem::new(Line::from(vec![
                 Span::styled(dot, dot_style),
-                Span::raw(name),
+                Span::styled(flag, name_style),
+                Span::styled(name, name_style),
                 Span::styled(format!(" +{}", f.added), GREEN),
                 Span::styled(format!(" -{}", f.removed), RED),
             ]))
@@ -396,6 +404,13 @@ fn draw_diff(frame: &mut Frame, area: Rect, app: &App) {
     // Turn our DiffLines into ratatui Lines. We build every line, then
     // `.scroll()` hides the first `app.scroll` of them.
     let mut lines: Vec<Line> = Vec::new();
+    // Risk flags first, one per line, so they are the first thing you read.
+    for risk in &current.risks {
+        lines.push(Line::from(Span::styled(
+            format!("! {}", risk.describe()),
+            RED.add_modifier(Modifier::BOLD),
+        )));
+    }
     for hunk in &current.diff.hunks {
         lines.push(Line::from(Span::styled(hunk_header(hunk), CYAN)));
         for l in hunk {
@@ -569,7 +584,7 @@ const HELP: &[(&str, &str)] = &[
     ("[  ]", "previous / next turn (its last snapshot)"),
     ("v", "compare mode: step, turn, session"),
     ("m  M", "mark file / whole turn reviewed (✓)"),
-    ("n", "next file not reviewed yet"),
+    ("n  !", "next unreviewed / flagged (!) file"),
     ("Tab", "show / hide the file list (narrow)"),
     ("?", "this help"),
     ("q  Esc  Ctrl+C", "quit"),
@@ -1143,6 +1158,39 @@ mod tests {
         assert!(screen.contains("Changed files 1/2 ✓"), "{screen}");
         assert!(screen.contains(">✓ src/a.rs +1 -1"), "{screen}");
         assert!(screen.contains("[turn 2/3] · ✓ reviewed"), "{screen}");
+    }
+
+    #[test]
+    fn risky_files_get_a_red_bang_and_the_reason_above_the_diff() {
+        let mut app = App::new(PathBuf::from("/proj"), History::new());
+        app.history
+            .record(Path::new("src/a.rs"), Some("fn a() {}\n".into()));
+        app.history
+            .record(Path::new(".env"), Some("KEY=1\n".into()));
+        app.playhead = 1;
+        let screen = render(&app, 100, 24);
+        println!("{screen}");
+        assert!(screen.contains(">●!.env +1 -0"), "{screen}");
+        assert!(screen.contains("  src/a.rs +1 -0"), "{screen}");
+        assert!(
+            screen.contains("│! secrets file: may hold passwords or keys"),
+            "{screen}"
+        );
+        // The flag and the name are red.
+        let mut terminal = Terminal::new(TestBackend::new(100, 24)).unwrap();
+        terminal.draw(|f| draw(f, &app)).unwrap();
+        let buf = terminal.backend().buffer();
+        let row = (0..24)
+            .find(|&y| {
+                (0..30)
+                    .map(|x| buf[(x, y)].symbol())
+                    .collect::<String>()
+                    .contains(".env")
+            })
+            .unwrap();
+        let bang = (0..30).find(|&x| buf[(x, row)].symbol() == "!").unwrap();
+        assert_eq!(buf[(bang, row)].fg, Color::Red);
+        assert_eq!(buf[(bang + 1, row)].fg, Color::Red);
     }
 
     #[test]

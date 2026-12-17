@@ -90,6 +90,23 @@ the AI edits the file again, the ✓ goes away on its own, so new changes never
 hide behind an old mark. Marks are saved with the session history and come back
 when you reopen Rewind. Press `?` in the app for every key.
 
+### Risky-change flags
+
+Some changes deserve a second look, so Rewind puts a red `!` next to the file
+and says why at the top of its diff. Press `!` to jump to the next flagged
+file. It flags:
+
+- **Tests**: a test file deleted, tests removed, or tests switched off
+  (`#[ignore]`, `it.skip`, `@pytest.mark.skip`, ...)
+- **Secrets**: `.env` files, keys and certificates, or something that looks
+  like a password, API key or token pasted into the code
+- **CI**: GitHub Actions workflows and other pipeline files
+- **Dependencies**: `Cargo.toml`, `package.json`, lockfiles, `requirements.txt`, ...
+- **Deletions**: a deleted file, or 50 or more lines removed
+
+A flag means "look here", not "this is wrong". In `--log` mode the reasons are
+printed under each change.
+
 ## License
 
 MIT

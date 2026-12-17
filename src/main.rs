@@ -29,6 +29,7 @@ mod git;
 mod logmode;
 mod plural;
 mod review;
+mod risk;
 mod rules;
 mod snapshot;
 mod store;
