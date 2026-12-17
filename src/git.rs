@@ -280,6 +280,7 @@ impl Repo {
                     Ok(Some(bytes)) => {
                         // Not valid UTF-8 = binary: skip it, like on disk.
                         if let Ok(text) = String::from_utf8(bytes) {
+                            let text = match_disk_line_endings(&dir.join(&entry.path), text);
                             if !on_file(entry.path.clone(), text) {
                                 break;
                             }
@@ -339,7 +340,10 @@ impl Repo {
             if size.parse::<u64>().map_or(true, |n| n > MAX_FILE_SIZE) {
                 continue;
             }
-            let path = PathBuf::from(path);
+            // git always writes `/` between folders. Rebuilding the path
+            // part by part uses the system's separator instead (`\` on
+            // Windows), so it matches the paths we get from the disk.
+            let path: PathBuf = path.split('/').collect();
             if skip(&path) {
                 continue;
             }
@@ -349,6 +353,29 @@ impl Repo {
             });
         }
         Ok(entries)
+    }
+}
+
+// Line endings. On Windows git usually stores files with `\n` line endings
+// but checks them out with `\r\n` (the `core.autocrlf` setting). The file
+// on disk then differs from HEAD on every line even though nobody changed it.
+// So if the file on disk uses `\r\n` and HEAD's version has no `\r` at all,
+// convert HEAD's version the same way git did when it checked the file out.
+// (`git cat-file --filters` would do this for us, but in `--batch` mode it
+// reports the wrong size, so we can't use it.)
+fn match_disk_line_endings(disk_path: &Path, text: String) -> String {
+    if text.contains('\r') || !text.contains('\n') {
+        return text;
+    }
+    // Only the start of the file is needed to see which style it uses.
+    let mut start = [0u8; 8192];
+    let n = std::fs::File::open(disk_path)
+        .and_then(|mut f| std::io::Read::read(&mut f, &mut start))
+        .unwrap_or(0);
+    if start[..n].windows(2).any(|pair| pair == b"\r\n") {
+        text.replace('\n', "\r\n")
+    } else {
+        text
     }
 }
 
@@ -474,7 +501,7 @@ pub mod tests {
         ));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
-        dir.canonicalize().unwrap()
+        dunce::canonicalize(&dir).unwrap()
     }
 
     // Run git in `dir` with a clean, predictable configuration.
@@ -521,13 +548,38 @@ pub mod tests {
             |_| false,
             &stop,
             |path, text| {
-                got.push((path.display().to_string(), text));
+                // Always `/` between folders, so the tests read the same on
+                // Windows (where paths use `\`).
+                let name: Vec<_> = path.iter().map(|p| p.to_string_lossy()).collect();
+                got.push((name.join("/"), text));
                 true
             },
         )
         .unwrap();
         got.sort();
         got
+    }
+
+    // On Windows git often checks files out with `\r\n` line endings while
+    // HEAD has `\n`. An untouched file must still match HEAD exactly.
+    #[test]
+    fn head_follows_the_line_endings_on_disk() {
+        need_git!();
+        let dir = repo_with_files(
+            "crlf",
+            &[("crlf.txt", "one\ntwo\n"), ("lf.txt", "one\ntwo\n")],
+        );
+        // Pretend git checked crlf.txt out with Windows line endings.
+        fs::write(dir.join("crlf.txt"), "one\r\ntwo\r\n").unwrap();
+        let repo = Git::system().discover(&dir).unwrap();
+        assert_eq!(
+            load(&repo, &dir),
+            [
+                ("crlf.txt".to_string(), "one\r\ntwo\r\n".to_string()),
+                ("lf.txt".to_string(), "one\ntwo\n".to_string()),
+            ]
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -482,7 +482,7 @@ mod tests {
         fs::create_dir_all(dir.join(".git")).unwrap();
         fs::write(dir.join("old.txt"), "old\n").unwrap();
         fs::write(dir.join("bin.dat"), [0xff, 0xfe, 0x00]).unwrap();
-        let root = dir.canonicalize().unwrap();
+        let root = dunce::canonicalize(&dir).unwrap();
 
         let stop = Arc::new(AtomicBool::new(false));
         let (rx, handle) = spawn(
@@ -715,7 +715,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("rewind-note-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("a.txt"), "a\n").unwrap();
-        let root = dir.canonicalize().unwrap();
+        let root = dunce::canonicalize(&dir).unwrap();
         let (app, _rx, stop, handle) = app_after_baseline(
             &root,
             Baseline::Start {

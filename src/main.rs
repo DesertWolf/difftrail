@@ -111,7 +111,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .unwrap_or_else(|| PathBuf::from("."));
     // `?` means: "if this failed, return the error from main right now;
     // otherwise give me the success value".
-    let root = root.canonicalize()?;
+    // `dunce` is like `canonicalize` but on Windows it avoids the odd
+    // `\\?\C:\...` form, which git and people find hard to read.
+    let root = dunce::canonicalize(root)?;
 
     // The stop flag is shared with the worker: setting it asks the thread to
     // finish. `Arc::clone` makes a second owner of the same flag (it does not

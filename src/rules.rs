@@ -274,7 +274,7 @@ mod tests {
         fs::write(dir.join(".rewindignore"), "secret.txt\n").unwrap();
         fs::write(dir.join(".git/info/exclude"), "excluded.txt\n").unwrap();
         fs::write(dir.join("sub/.gitignore"), "local.txt\n").unwrap();
-        dir.canonicalize().unwrap()
+        dunce::canonicalize(&dir).unwrap()
     }
 
     #[test]
@@ -365,7 +365,7 @@ mod tests {
         fs::create_dir_all(dir.join("target/debug")).unwrap();
         fs::create_dir_all(dir.join("node_modules/pkg")).unwrap();
         fs::create_dir_all(dir.join("web/node_modules/pkg")).unwrap();
-        dir.canonicalize().unwrap()
+        dunce::canonicalize(&dir).unwrap()
     }
 
     #[test]
