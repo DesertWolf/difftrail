@@ -233,7 +233,18 @@ pub fn position_text(
 }
 
 fn draw_file_list(frame: &mut Frame, area: Rect, app: &App, files: &[FileEntry]) {
-    let block = Block::bordered().title(" Changed files ");
+    // The title counts reviewed files: " Changed files 2/5 ✓ ", or just
+    // " Files 2/5 ✓ " when the list is narrow.
+    let (done, total) = app.review_counts();
+    let long = format!(" Changed files {done}/{total} ✓ ");
+    let title = if files.is_empty() {
+        " Changed files ".to_string()
+    } else if long.chars().count() + 2 <= area.width as usize {
+        long
+    } else {
+        format!(" Files {done}/{total} ✓ ")
+    };
+    let block = Block::bordered().title(title);
     // Inside the border, minus 1 column for the highlight marker ">".
     let inner_width = area.width.saturating_sub(2 + 1) as usize;
 
@@ -244,7 +255,11 @@ fn draw_file_list(frame: &mut Frame, area: Rect, app: &App, files: &[FileEntry])
             // Build the row as a `Line` made of colored `Span`s.
             // ● = the file of the snapshot under the playhead. ◦ (dim) = it was
             // already different from the baseline at launch: not this session.
-            let (dot, dot_style) = if f.pre_existing {
+            // ✓ = this version of the file is marked as reviewed (`m`); it
+            // takes the place of the other two.
+            let (dot, dot_style) = if app.is_reviewed(&f.path) {
+                ("✓ ", GREEN)
+            } else if f.pre_existing {
                 ("◦ ", DIM)
             } else if i == 0 {
                 ("● ", GREEN)
@@ -363,7 +378,15 @@ fn draw_diff(frame: &mut Frame, area: Rect, app: &App) {
     } else {
         ""
     };
-    let rest = format!(" · {what}{closed} · {} {mode_tag} ", current.kind.label());
+    let reviewed = if app.is_reviewed(&current.path) {
+        " · ✓ reviewed"
+    } else {
+        ""
+    };
+    let rest = format!(
+        " · {what}{closed} · {} {mode_tag}{reviewed} ",
+        current.kind.label()
+    );
     let path_room = (area.width as usize).saturating_sub(2 + 1 + rest.chars().count());
     let title = format!(
         " {}{rest}",
@@ -413,6 +436,7 @@ const HINTS: &[(u8, &str)] = &[
     (5, "L live"),
     (6, "[ ] turn"),
     (7, "v mode"),
+    (6, "m reviewed"),
     (8, "j/k scroll"),
     (9, "Tab files"),
     (2, "? help"),
@@ -544,6 +568,8 @@ const HELP: &[(&str, &str)] = &[
     ("g", "scroll to the top"),
     ("[  ]", "previous / next turn (its last snapshot)"),
     ("v", "compare mode: step, turn, session"),
+    ("m  M", "mark file / whole turn reviewed (✓)"),
+    ("n", "next file not reviewed yet"),
     ("Tab", "show / hide the file list (narrow)"),
     ("?", "this help"),
     ("q  Esc  Ctrl+C", "quit"),
@@ -1004,7 +1030,7 @@ mod tests {
     // and measure exactly one column.
     #[test]
     fn only_single_width_glyphs() {
-        const ALLOWED: &str = "│┃┌┐└┘─…·→←↑↓●◦‖";
+        const ALLOWED: &str = "│┃┌┐└┘─…·→←↑↓●◦‖✓";
         let mut app = fake_app();
         let mut screens = vec![
             render(&app, 140, 30),
@@ -1103,6 +1129,20 @@ mod tests {
             .filter(|&x| buf[(x, tick_row)].modifier.contains(Modifier::REVERSED))
             .collect();
         assert_eq!(reversed, [5]);
+    }
+
+    #[test]
+    fn reviewed_files_get_a_check_and_the_list_counts_them() {
+        let mut app = turns_frame_app(); // turn 2: a.rs (selected) and b.rs
+        let screen = render(&app, 100, 24);
+        assert!(screen.contains("Changed files 0/2 ✓"), "{screen}");
+        assert!(!screen.contains("✓ reviewed"));
+        press(&mut app, KeyCode::Char('m'));
+        let screen = render(&app, 100, 24);
+        println!("{screen}");
+        assert!(screen.contains("Changed files 1/2 ✓"), "{screen}");
+        assert!(screen.contains(">✓ src/a.rs +1 -1"), "{screen}");
+        assert!(screen.contains("[turn 2/3] · ✓ reviewed"), "{screen}");
     }
 
     #[test]

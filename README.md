@@ -74,6 +74,22 @@ rewind path/to/project
 
 History is saved in a `.rewind/` folder inside the watched folder.
 
+### Reviewing changes
+
+While the AI works, tick off what you've checked:
+
+| Key | What it does |
+| --- | --- |
+| `m` | mark the selected file as reviewed (press again to undo) |
+| `M` | mark every file the AI touched in the current turn |
+| `n` | jump to the next file you haven't reviewed yet |
+
+Reviewed files get a green ✓ in the file list, and the list title counts them
+(`Changed files 3/7 ✓`). A mark belongs to the exact version you looked at: if
+the AI edits the file again, the ✓ goes away on its own, so new changes never
+hide behind an old mark. Marks are saved with the session history and come back
+when you reopen Rewind. Press `?` in the app for every key.
+
 ## License
 
 MIT
