@@ -12,6 +12,15 @@ review the diffs live as they happen or scroll back through the history.
 brew install DesertWolf/tap/rewind
 ```
 
+To update later, use the full name too:
+
+```sh
+brew upgrade DesertWolf/tap/rewind
+```
+
+(Homebrew has an unrelated app also called "rewind", so a plain
+`brew upgrade rewind` picks that one and fails.)
+
 **macOS or Linux (install script)**
 
 ```sh
