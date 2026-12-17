@@ -1,4 +1,5 @@
 // `--log` mode: the only place in Rewind that prints to stdout/stderr.
+// (So `--help`, `--version` and error messages are printed from here too.)
 //
 // The full-screen UI owns the terminal, so anything printed while it is up
 // would scroll the screen and stack copies of it. Keeping every print in this
@@ -24,6 +25,41 @@ const CYAN: &str = "\x1b[36m";
 const DIM: &str = "\x1b[2m";
 const RESET: &str = "\x1b[0m";
 const MAX_DIFF_LINES: usize = 40;
+
+// `rewind --version`. `CARGO_PKG_VERSION` is the `version` in Cargo.toml,
+// baked in when the program is built.
+pub fn print_version() {
+    println!("rewind {}", env!("CARGO_PKG_VERSION"));
+}
+
+// `rewind --help`.
+pub fn print_help() {
+    println!(
+        "rewind {version}
+Watch a folder while an AI coding partner edits it, and review every change.
+
+Usage: rewind [options] [folder]     (folder defaults to the current one)
+
+Options:
+  --baseline auto|git|start  compare with the last git commit (git), the files
+                             when Rewind started (start), or git if possible (auto)
+  --turn-gap <seconds>       how long a pause starts a new turn (default 3)
+  --new                      start a fresh session instead of resuming the last one
+  --no-save                  keep history in memory only, write nothing to .rewind/
+  --max-history-mb <n>       delete the oldest saved sessions above n MB (default 200)
+  --log                      print changes as text instead of the full-screen view
+  --no-diff                  with --log: list changed files without their diffs
+  --debug-log <file>         write debugging details to <file>
+  -h, --help                 show this help
+  -V, --version              show the version",
+        version = env!("CARGO_PKG_VERSION")
+    );
+}
+
+// An error that stopped Rewind, in plain words, on stderr.
+pub fn print_error(message: &str) {
+    eprintln!("rewind: {message}");
+}
 
 // The old stdout mode, kept for debugging. It uses the same worker thread,
 // so files are read in exactly one place.
