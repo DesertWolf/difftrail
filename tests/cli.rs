@@ -21,6 +21,52 @@ fn run(args: &[&str]) -> (bool, String) {
 }
 
 #[test]
+fn version_and_help_print_and_exit() {
+    for flag in ["--version", "-V"] {
+        let out = Command::new(env!("CARGO_BIN_EXE_rewind"))
+            .arg(flag)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{flag}");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(
+            stdout.trim(),
+            format!("rewind {}", env!("CARGO_PKG_VERSION"))
+        );
+    }
+    for flag in ["--help", "-h"] {
+        let out = Command::new(env!("CARGO_BIN_EXE_rewind"))
+            .arg(flag)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{flag}");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(stdout.contains("Usage: rewind"), "{stdout}");
+        assert!(stdout.contains("--baseline"), "{stdout}");
+    }
+}
+
+#[test]
+fn bad_arguments_get_plain_error_messages() {
+    for (args, expect) in [
+        (&["--frobnicate"][..], "unknown option '--frobnicate'"),
+        (
+            &["no-such-folder-xyz"][..],
+            "folder not found: no-such-folder-xyz",
+        ),
+        (&["Cargo.toml"][..], "not a folder:"),
+        (&[".", "src"][..], "only one folder"),
+    ] {
+        let (ok, stderr) = run(args);
+        assert!(!ok, "{args:?} should fail");
+        assert!(stderr.starts_with("rewind: "), "{args:?}: {stderr}");
+        assert!(stderr.contains(expect), "{args:?}: {stderr}");
+        // No Rust debug output like `Os { code: 2, ... }`.
+        assert!(!stderr.contains("Os {"), "{args:?}: {stderr}");
+    }
+}
+
+#[test]
 fn turn_gap_needs_a_valid_number_of_seconds() {
     for (args, expect) in [
         (&["--turn-gap"][..], "needs a number"),
