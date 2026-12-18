@@ -223,7 +223,9 @@ cargo test
 cargo run -- path/to/some/project
 ```
 
-Releases are described in [RELEASING.md](RELEASING.md).
+See [CONTRIBUTING.md](CONTRIBUTING.md) for how to send a change,
+[CHANGELOG.md](CHANGELOG.md) for what's new in each version, and
+[RELEASING.md](RELEASING.md) for how releases are made.
 
 ## Used to be called Rewind
 

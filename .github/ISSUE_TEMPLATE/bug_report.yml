@@ -1,0 +1,72 @@
+name: Bug report
+description: Something in difftrail is broken or acts strangely.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for taking the time to report this! The more of these you can
+        fill in, the faster it can be fixed.
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened?
+      description: What did you see, and what did you expect to see instead?
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: How can someone else make it happen?
+      placeholder: |
+        1. Run `difftrail` in a git project
+        2. Ask the AI agent to edit a file
+        3. Press `r` on that file
+        4. ...
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: difftrail version
+      description: The output of `difftrail --version`.
+      placeholder: difftrail 0.4.0
+    validations:
+      required: true
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating system
+      options:
+        - macOS
+        - Linux
+        - Windows
+        - Other
+    validations:
+      required: true
+  - type: input
+    id: install
+    attributes:
+      label: How did you install it?
+      placeholder: Homebrew, install script, .deb, cargo install, ...
+  - type: input
+    id: terminal
+    attributes:
+      label: Terminal app
+      description: Display problems often depend on the terminal.
+      placeholder: Terminal.app, iTerm2, Windows Terminal, GNOME Terminal, ...
+  - type: input
+    id: agent
+    attributes:
+      label: AI agent or editor making the changes (if any)
+      placeholder: Claude Code, opencode, Cursor, Warp AI, ...
+  - type: textarea
+    id: logs
+    attributes:
+      label: Error output or debug log
+      description: |
+        Paste any error message. For tricky bugs, run
+        `difftrail --debug-log difftrail.log` and paste the relevant part of
+        that file. Please remove anything private (paths, code, secrets) first.
+      render: text
