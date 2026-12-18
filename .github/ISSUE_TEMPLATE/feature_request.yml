@@ -1,0 +1,31 @@
+name: Feature request
+description: An idea that would make difftrail more useful.
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What are you trying to do?
+      description: |
+        Describe the situation or problem, not just the solution. For example:
+        "When my agent edits 20 files at once, I lose track of which ones I've
+        already looked at."
+    validations:
+      required: true
+  - type: textarea
+    id: idea
+    attributes:
+      label: What would you like difftrail to do?
+      description: Your idea for how it could work (keys, options, what you'd see).
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Anything you do today instead?
+      description: Workarounds, or other tools that do this well.
+  - type: input
+    id: agent
+    attributes:
+      label: AI agent or editor you use with difftrail
+      placeholder: Claude Code, opencode, Cursor, Warp AI, ...
